@@ -256,8 +256,7 @@ def create_paper_ranking_artifact(
             ranked["signal_date"] = signal_day.isoformat()
             ranked["selected_target"] = ranked["rank"].le(int(config["strategy"]["max_positions"]))
             ranking = ranked[["signal_date", "symbol", "momentum", "rank", "selected_target"]].copy()
-            if ranking.empty:
-                raise ValueError("没有满足冻结基线筛选条件的排名候选")
+            # 全部信号低于冻结门槛时，空排名是有效的“空目标”，不能伪造成输入失败。
             generated = datetime.now(timezone.utc) if now_utc is None else _coerce_utc(now_utc)
             report["ranking_generated_at_utc"] = _iso_utc(generated)
             report["candidate_count"] = int(len(ranking))

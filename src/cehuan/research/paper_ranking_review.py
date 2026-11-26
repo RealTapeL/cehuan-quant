@@ -155,13 +155,118 @@ def _check_rank_frame(frame: pd.DataFrame, label: str, *, allow_empty: bool = Fa
     return result
 
 
+def read_sealed_ranking_artifact(
+    *, ranking_dir: str | Path, allow_synthetic: bool = False,
+) -> dict[str, Any]:
+    """读取并核验一份封存排名，供复盘和纸面调度复用。
+
+    参数：`ranking_dir` 为含排名 CSV 与 manifest 的目录；`allow_synthetic` 仅允许显式合成验收读取 SYNTHETIC 产物。
+    返回：manifest、规范排名表、目标代码、目标配置及关键散列。
+    副作用：只读文件并计算 SHA-256。异常：状态、哈希、配置绑定或排名语义不符时拒绝；空排名是有效的空目标。
+    """
+    run_dir = _repo_path(ranking_dir)
+    manifest_path = run_dir / "paper-ranking-manifest.json"
+    manifest = _read_json(manifest_path, "排名运行清单")
+    if manifest.get("record_type") != "PAPER_RANKING_RUN":
+        raise ValueError("输入目录不是纸面排名运行")
+    allowed_classifications = {"FORWARD_PAPER"}
+    if allow_synthetic:
+        allowed_classifications.add("SYNTHETIC")
+    if manifest.get("classification") not in allowed_classifications:
+        raise ValueError("排名分类不符合本次读取模式")
+    if manifest.get("status") not in {"CAPTURED", "CAPTURED_WITH_EXCLUSIONS"}:
+        raise ValueError("输入排名不是已封存的 CAPTURED 状态")
+    if manifest.get("orders_generated") is True or manifest.get("strategy_returns_computed") is True:
+        raise ValueError("排名产物越过纸面研究边界")
+
+    ranking_path = run_dir / str(manifest.get("ranking_file") or "ranking.csv")
+    ranking_hash = _verify_file(ranking_path, manifest.get("ranking_file_sha256", ""), "原排名")
+    ranking = _check_rank_frame(_csv(ranking_path, "原排名"), "原排名", allow_empty=True)
+    candidate_count = manifest.get("candidate_count")
+    if not isinstance(candidate_count, int) or candidate_count != len(ranking):
+        raise ValueError("原排名数量与 manifest.candidate_count 不一致")
+    signal_date = str(manifest.get("signal_date", ""))
+    if not signal_date:
+        raise ValueError("排名运行清单缺少 signal_date")
+    if not ranking.empty and ranking["signal_date"].unique().tolist() != [signal_date]:
+        raise ValueError("排名信号日期与 manifest 不一致")
+
+    strategy_config = manifest.get("strategy_config")
+    if not isinstance(strategy_config, dict):
+        raise ValueError("排名清单缺少 strategy_config")
+    try:
+        max_positions = int(strategy_config["max_positions"])
+        lookback_sessions = int(strategy_config["lookback_sessions"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("排名清单缺少有效 max_positions 或 lookback_sessions") from None
+    if max_positions < 1 or lookback_sessions < 1:
+        raise ValueError("排名清单中的持仓上限或动量窗口无效")
+    expected_targets = ranking["rank"].astype(int).le(max_positions)
+    actual_targets = ranking["selected_target"].astype(str).str.lower().isin({"true", "1"})
+    if not actual_targets.reset_index(drop=True).equals(expected_targets.reset_index(drop=True)):
+        raise ValueError("selected_target 与排名及 max_positions 不一致")
+    if not ranking.empty:
+        expected_order = ranking.sort_values(
+            ["momentum", "symbol"], ascending=[False, True], kind="stable",
+        )["symbol"].astype(str).tolist()
+        if ranking["symbol"].astype(str).tolist() != expected_order:
+            raise ValueError("原排名顺序与动量降序、证券代码升序不一致")
+
+    input_paths = manifest.get("input_paths") or {}
+    bound_files = (
+        ("bars", "input_data_sha256", "排名行情"),
+        ("config", "config_sha256", "策略配置"),
+        ("trading_calendar", "trading_calendar_sha256", "交易日历"),
+        ("point_in_time_universe", "universe_sha256", "点时研究池"),
+        ("source_capture_manifest", "source_capture_manifest_sha256", "输入抓取清单"),
+    )
+    verified_inputs: dict[str, str] = {}
+    for path_key, digest_key, label in bound_files:
+        raw_path = input_paths.get(path_key)
+        expected_hash = manifest.get(digest_key)
+        if raw_path is None and expected_hash is None:
+            continue
+        if not raw_path or not expected_hash:
+            raise ValueError(f"排名清单的 {label} 路径与散列绑定不完整")
+        path = _repo_path(raw_path)
+        verified_inputs[path_key] = _verify_file(path, expected_hash, label)
+
+    window_symbols: list[str] = []
+    window_hash = manifest.get("window_audit_sha256")
+    if window_hash:
+        window_path = run_dir / "window-audit.csv"
+        verified_inputs["window_audit"] = _verify_file(window_path, window_hash, "窗口审计")
+        window = _csv(window_path, "窗口审计")
+        if "symbol" not in window or window["symbol"].astype(str).duplicated().any():
+            raise ValueError("窗口审计证券字段缺失或存在重复")
+        window_symbols = sorted(window["symbol"].astype(str).tolist())
+    elif manifest.get("classification") == "FORWARD_PAPER":
+        raise ValueError("前瞻排名缺少已封存的窗口审计")
+
+    return {
+        "manifest": manifest,
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": sha256_file(manifest_path),
+        "ranking": ranking,
+        "ranking_path": str(ranking_path),
+        "ranking_sha256": ranking_hash,
+        "signal_date": signal_date,
+        "target_symbols": ranking.loc[actual_targets, "symbol"].astype(str).tolist(),
+        "max_positions": max_positions,
+        "lookback_sessions": lookback_sessions,
+        "window_symbols": window_symbols,
+        "verified_input_hashes": verified_inputs,
+    }
+
+
 def build_paper_ranking_facts(
     *, ranking_dir: str | Path, capture_manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """从封存纸面排名目录重建可核查程序事实，不重新运行排名。参数：ranking_dir 为排名归档，capture_manifest_path 可绑定来源抓取清单。返回：排名、窗口、来源、限制和证据目录。副作用：只读输入并计算哈希。异常：文件哈希、结构或跨文件事实不一致时拒绝。"""
     run_dir = _repo_path(ranking_dir)
     manifest_path = run_dir / "paper-ranking-manifest.json"
-    manifest = _read_json(manifest_path, "排名运行清单")
+    sealed_ranking = read_sealed_ranking_artifact(ranking_dir=run_dir)
+    manifest = sealed_ranking["manifest"]
     if manifest.get("record_type") != "PAPER_RANKING_RUN" or manifest.get("classification") != "FORWARD_PAPER":
         raise ValueError("输入目录不是 FORWARD_PAPER 排名运行")
     if manifest.get("status") not in {"CAPTURED", "CAPTURED_WITH_EXCLUSIONS"}:
@@ -202,7 +307,7 @@ def build_paper_ranking_facts(
     h1_path = run_dir / "h1-ranking.csv"
     diff_path = run_dir / "ranking-difference.csv"
     audit_path = run_dir / "window-audit.csv"
-    original = _check_rank_frame(_csv(ranking_path, "原排名"), "原排名")
+    original = _check_rank_frame(_csv(ranking_path, "原排名"), "原排名", allow_empty=True)
     h1 = _check_rank_frame(_csv(h1_path, "H1 排名"), "H1 排名", allow_empty=True)
     diff = _csv(diff_path, "排名差异")
     window = _csv(audit_path, "窗口审计")
@@ -240,7 +345,7 @@ def build_paper_ranking_facts(
     if not set(original["symbol"]).issubset(set(symbols)):
         raise ValueError("排名中出现窗口审计研究池以外的证券")
     signal_date = str(manifest.get("signal_date", ""))
-    if original["signal_date"].unique().tolist() != [signal_date] or (not h1.empty and h1["signal_date"].unique().tolist() != [signal_date]):
+    if (not original.empty and original["signal_date"].unique().tolist() != [signal_date]) or (not h1.empty and h1["signal_date"].unique().tolist() != [signal_date]):
         raise ValueError("排名信号日期与 manifest 不一致")
 
     window_by_symbol = window.set_index(window["symbol"].astype(str))["window_status"].astype(str).to_dict()

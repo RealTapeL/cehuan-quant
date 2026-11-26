@@ -10,6 +10,7 @@ from pathlib import Path
 import pandas as pd
 
 from cehuan.research.forward_ranking import _build_h1_ranking_comparison, create_paper_ranking_artifact
+from cehuan.research.paper_ranking_review import read_sealed_ranking_artifact
 
 
 def _bars_csv(path: Path) -> tuple[Path, str]:
@@ -70,6 +71,34 @@ def test_synthetic_paper_ranking_is_generated_and_bound_to_current_inputs(tmp_pa
     assert manifest["config_sha256"] == _sha(config)
     assert manifest["orders_generated"] is False
     assert manifest["strategy_returns_computed"] is False
+
+
+def test_valid_empty_synthetic_ranking_is_a_sealed_empty_target(tmp_path: Path) -> None:
+    """验证零候选会以有效空目标封存，而非被误判为采集失败。"""
+    bars, signal_date = _bars_csv(tmp_path / "bars.csv")
+    repo = Path(__file__).resolve().parents[1]
+    config_path = tmp_path / "empty-config.toml"
+    config_path.write_text(
+        (repo / "configs/default.toml").read_text(encoding="utf-8").replace(
+            "min_momentum = 0.0", "min_momentum = 100.0",
+        ),
+        encoding="utf-8",
+    )
+    result = create_paper_ranking_artifact(
+        bars_path=bars,
+        config_path=config_path,
+        signal_date=signal_date,
+        output_dir=tmp_path / "empty-ranking",
+        classification="SYNTHETIC",
+        now_utc=datetime(2026, 11, 5, 7, 10, tzinfo=timezone.utc),
+    )
+
+    sealed = read_sealed_ranking_artifact(ranking_dir=result["output_dir"], allow_synthetic=True)
+
+    assert result["manifest"]["status"] == "CAPTURED"
+    assert result["manifest"]["candidate_count"] == 0
+    assert sealed["ranking"].empty
+    assert sealed["target_symbols"] == []
 
 
 def test_forward_ranking_without_capture_manifest_creates_needs_data_record(tmp_path: Path) -> None:

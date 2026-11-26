@@ -138,7 +138,7 @@ def _sealed_fixture(root: Path, *, h1_changed: bool = False) -> tuple[Path, Path
         "candidate_count": len(ranking), "h1_candidate_count": len(h1_ranking), "h1_top_n_changed": h1_changed,
         "removed_from_original_top_n": ["SH600000"] if h1_changed else [],
         "added_to_h1_top_n": ["SH600001"] if h1_changed else [],
-        "strategy_config": {"max_positions": 2},
+        "strategy_config": {"lookback_sessions": 20, "max_positions": 2},
         "window_scope": {"point_in_time_universe_members": len(symbols), "complete_symbols": len(symbols),
                          "excluded_symbols": 0, "suspended_window_symbols": int(h1_changed)},
         "ranking_generated_at_utc": finished_at.isoformat(), "finished_at_utc": finished_at.isoformat(),
