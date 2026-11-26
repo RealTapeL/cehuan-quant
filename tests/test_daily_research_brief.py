@@ -9,21 +9,79 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pytest
 
 from cehuan.config import load_config
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.research.controlled_experiments import build_experiment_capabilities
 from cehuan.research.daily_research_brief import (
     _report_markdown,
+    _rejected_hypothesis_audit,
     _scan_incomplete_ranking_statuses,
     latest_completed_session,
     run_daily_research_brief,
 )
-from cehuan.research.research_agent import StubResearchModel, generate_validated_hypothesis
+from cehuan.research.research_agent import (
+    ModelReply, ResearchHypothesisRejected, ResearchModelRequestError,
+    StubResearchModel, generate_validated_hypothesis,
+)
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 SYNTHETIC_INPUT = Path(__file__).resolve().parents[1] / "examples" / "strategy-research-agent-input.synthetic.json"
+
+
+@pytest.mark.parametrize("request_failure", [True, False])
+def test_rejected_audit_distinguishes_request_from_response(request_failure: bool) -> None:
+    """合成模型覆盖请求失败、非法响应及安全审计字段。"""
+    class SyntheticModel:
+        provider = "synthetic-provider"
+        model = "synthetic-model"
+        safe_endpoint = None
+
+        def generate(self, **kwargs):
+            if request_failure:
+                raise ResearchModelRequestError("LLM 请求失败：TimeoutError")
+            return ModelReply('{"private_response":"sk-secret-should-not-appear"}', self.provider, self.model,
+                              usage={"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10})
+
+    payload = json.loads(SYNTHETIC_INPUT.read_text(encoding="utf-8"))
+    with pytest.raises(ResearchHypothesisRejected) as rejected:
+        generate_validated_hypothesis(SyntheticModel(), input_payload=payload, phase="initial",
+                                      input_data_digest="a" * 64, experiment_id="synthetic", max_retries=0)
+    mapped = _rejected_hypothesis_audit(rejected.value.audit)
+    assert mapped["provider"] == "synthetic-provider"
+    assert mapped["model"] == "synthetic-model"
+    assert mapped["call_count"] == 1 and mapped["retry_count"] == 0
+    assert len(mapped["prompt_sha256"]) == 64
+    assert mapped["status"] == ("MODEL_REQUEST_FAILED" if request_failure else "MODEL_REVIEW_REJECTED")
+    assert mapped["attempts"][0]["status"] == ("REQUEST_FAILED" if request_failure else "REJECTED")
+    assert mapped["usage"] == (None if request_failure else {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10})
+    assert "sk-secret" not in json.dumps(mapped)
+
+
+def test_rejected_audit_missing_metadata_is_unknown_and_redacted() -> None:
+    """缺失元数据和不可信原因不会被补造，也不会泄露任意文本。"""
+    mapped = _rejected_hypothesis_audit({
+        "provider": "sk-secret-should-not-appear", "response_classification": "MODEL_REQUEST_FAILED",
+        "attempts": [{"attempt": 1, "status": "REQUEST_FAILED", "reason": "secret response body"}],
+    })
+    assert mapped["provider"] is None and mapped["model"] is None
+    assert mapped["usage"] is None and mapped["prompt_sha256"] is None
+    assert "secret" not in json.dumps(mapped)
+
+
+def test_rejected_audit_redacts_unprefixed_key_from_model(monkeypatch) -> None:
+    """无常见前缀的密钥误作模型名时不进入审计。"""
+    monkeypatch.setenv("CEHUAN_LLM_API_KEY", "examplecredential123456")
+    mapped = _rejected_hypothesis_audit({
+        "model": "examplecredential123456", "provider": "openai-compatible-chat-completions",
+        "response_classification": "MODEL_REQUEST_FAILED",
+        "attempts": [{"attempt": 1, "status": "REQUEST_FAILED", "reason": "LLM 请求失败：TimeoutError"}],
+    })
+    assert mapped["model"] is None
+    assert mapped["provider"] == "openai-compatible-chat-completions"
+    assert "examplecredential123456" not in json.dumps(mapped)
 
 
 def _sha(path: Path) -> str:

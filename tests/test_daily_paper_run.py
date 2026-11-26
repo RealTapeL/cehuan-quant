@@ -9,10 +9,13 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+import pytest
 
 from cehuan.data.security_identity import IDENTITY_EVENT_COLUMNS
 from cehuan.research import daily_paper_run
+from cehuan.research import daily_research_brief
 from cehuan.research.lookback_pair import FIXED_SYMBOLS
+from cehuan.research.research_agent import ModelReply, ResearchModelRequestError
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -109,7 +112,7 @@ def _clock(start: datetime):
 
 
 def _run(
-    root: Path, monkeypatch, *, omit_signal_member: bool = False,
+    root: Path, monkeypatch, *, omit_signal_member: bool = False, model_mode: str | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """私有测试辅助函数，用于运行。 参数：`root`：代码标识“root”（含义待核实）场景输入；`monkeypatch`：pytest 提供的环境/属性替换工具；`omit_signal_member`：代码标识“omit”（含义待核实）信号成员场景输入。 返回：tuple[Path, list[dict[str, Any]]]，供调用处构造夹具或断言复用。"""
     monkeypatch.setattr(daily_paper_run, "REPO_ROOT", root)
@@ -129,12 +132,40 @@ def _run(
         config_path=config,
         identity_events_path=identity,
         brief_output_root=root / "outputs" / "daily-briefs",
-        model_mode="llm" if omit_signal_member else "stub",
+        model_mode=model_mode or ("llm" if omit_signal_member else "stub"),
         now=start,
         clock_fn=_clock(start),
         session_factory=factory,
     )
     return run_dir, factory_arguments
+
+
+@pytest.mark.parametrize("request_failure", [True, False])
+def test_daily_brief_persists_safe_failure_audit(tmp_path: Path, monkeypatch, request_failure: bool) -> None:
+    """合成采集与模型失败贯穿每日简报，核对清单中实际保存的审计。"""
+    class FailureModel:
+        provider = "synthetic-provider"
+        model = "synthetic-model"
+        safe_endpoint = None
+
+        def generate(self, **kwargs):
+            if request_failure:
+                raise ResearchModelRequestError("LLM 请求失败：TimeoutError")
+            return ModelReply('{"leaked":"sk-sensitive-response"}', self.provider, self.model,
+                              usage={"prompt_tokens": 4, "total_tokens": 4})
+
+    monkeypatch.setattr(daily_research_brief, "resolve_research_model", lambda *args: (FailureModel(), {}))
+    run_dir, _ = _run(tmp_path, monkeypatch, model_mode="llm")
+    daily = json.loads((run_dir / "daily-run-manifest.json").read_text(encoding="utf-8"))
+    brief_dir = Path(daily["brief_path"]).parent
+    audit = json.loads((brief_dir / "model-audit.json").read_text(encoding="utf-8"))
+    brief = json.loads((brief_dir / "brief-manifest.json").read_text(encoding="utf-8"))
+    expected = "MODEL_REQUEST_FAILED" if request_failure else "MODEL_REVIEW_REJECTED"
+    assert daily["status"] == brief["status"] == audit["status"] == expected
+    assert audit["provider"] == "synthetic-provider" and audit["model"] == "synthetic-model"
+    assert audit["usage"] == (None if request_failure else {"prompt_tokens": 4, "total_tokens": 4})
+    assert audit["cost_status"] == "UNKNOWN_NO_RELIABLE_RATE"
+    assert "sk-sensitive-response" not in (brief_dir / "model-audit.json").read_text(encoding="utf-8")
 
 
 def test_daily_paper_workflow_synthetic_capture_rank_and_brief(tmp_path: Path, monkeypatch) -> None:

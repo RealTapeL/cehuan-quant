@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import uuid
 from datetime import datetime, time, timezone
 from pathlib import Path
@@ -32,6 +34,70 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DEFAULT_AGENT_CONFIG = REPO_ROOT / "configs" / "research_agent.toml"
 DEFAULT_CONFIG = REPO_ROOT / "configs" / "default.toml"
 REAL_CLASSIFICATION = "REAL_MARKET_DAILY_RESEARCH_BRIEF"
+
+
+def _rejected_hypothesis_audit(audit: Mapping[str, Any]) -> dict[str, Any]:
+    """将内部失败审计压缩为可公开保存的状态、有限原因和调用统计。"""
+    def identifier(value: Any) -> str | None:
+        if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value):
+            return None
+        if re.search(r"(?i)(?:^sk-|api.?key|token|secret|password)", value):
+            return None
+        if any(secret and secret in value for name, secret in os.environ.items()
+               if re.search(r"(?i)(?:api.?key|token|secret|password)", name)):
+            return None
+        return value
+
+    def safe_reason(value: Any) -> str:
+        # 校验器的未知字段可能由模型控制，故只输出固定原因，不复制自由文本。
+        text = str(value)
+        categories = (
+            ("LLM 请求失败", "LLM 请求失败"),
+            ("研究假设缺少字段", "研究假设缺少必需字段"),
+            ("schema 未支持字段", "存在 schema 未支持字段或动作"),
+            ("真实行情摘要 evidence 校验失败", "真实行情摘要 evidence 校验失败"),
+            ("input_data_digest", "input_data_digest 不符合要求"),
+            ("experiment_id", "experiment_id 不符合要求"),
+            ("status 必须", "status 不符合要求"),
+            ("LLM 响应缺少 choices", "LLM 响应缺少消息内容"),
+        )
+        if re.match(r"(?:Expecting|Extra data|Unterminated string|Invalid control character|Invalid \\\\escape)", text):
+            return "JSON 解析失败"
+        return next((label for marker, label in categories if marker in text), "其他校验或响应错误（详细内容已脱敏）")[:160]
+
+    raw_attempts = audit.get("attempts")
+    attempts = []
+    for item in raw_attempts if isinstance(raw_attempts, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        number = item.get("attempt")
+        state = item.get("status")
+        attempts.append({
+            "attempt": number if isinstance(number, int) and not isinstance(number, bool) and number > 0 else None,
+            "status": state if state in {"REQUEST_FAILED", "REJECTED", "VALIDATED"} else "UNKNOWN",
+            "reason": safe_reason(item.get("reason", "")),
+        })
+    classification = audit.get("response_classification")
+    last_status = attempts[-1]["status"] if attempts else None
+    if classification == "MODEL_REQUEST_FAILED" and last_status == "REQUEST_FAILED":
+        status, failure = "MODEL_REQUEST_FAILED", "MODEL_REQUEST_FAILED"
+    elif classification == "REJECTED_STRUCTURED_HYPOTHESIS" and last_status == "REJECTED":
+        status, failure = "MODEL_REVIEW_REJECTED", "STRUCTURED_OUTPUT_VALIDATION_FAILED"
+    else:
+        status, failure = "MODEL_AUDIT_UNCLASSIFIED", "INCONSISTENT_OR_MISSING_FAILURE_AUDIT"
+    raw_usage = audit.get("response_usage")
+    usage = {key: raw_usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+             if isinstance(raw_usage, Mapping) and isinstance(raw_usage.get(key), int)
+             and not isinstance(raw_usage[key], bool) and raw_usage[key] >= 0}
+    prompt_hash = audit.get("prompt_sha256")
+    return {
+        "status": status, "failure_category": failure,
+        "provider": identifier(audit.get("provider")), "model": identifier(audit.get("model")),
+        "call_count": len(attempts), "retry_count": max(0, len(attempts) - 1),
+        "attempts": attempts, "usage": usage or None,
+        "prompt_sha256": prompt_hash if isinstance(prompt_hash, str) and re.fullmatch(r"[a-fA-F0-9]{64}", prompt_hash) else None,
+        "response_classification": classification if classification in {"MODEL_REQUEST_FAILED", "REJECTED_STRUCTURED_HYPOTHESIS"} else "UNKNOWN",
+    }
 
 
 def _repo_path(value: str | Path) -> Path:
@@ -563,15 +629,8 @@ def run_daily_research_brief(
                     _write_json(proposal_review, run_dir / "proposal-review.json")
                     model_audit["research_summary_sha256"] = sha256_file(summary_path)
             except ResearchHypothesisRejected as exc:
-                attempt_audit = exc.audit
-                model_audit.update({
-                    "status": "MODEL_REVIEW_REJECTED",
-                    "failure_category": "STRUCTURED_OUTPUT_VALIDATION_FAILED",
-                    "call_count": attempt_audit.get("attempt_count", 0),
-                    "usage": attempt_audit.get("response_usage"),
-                    "prompt_sha256": attempt_audit.get("prompt_sha256"),
-                })
-                status = "MODEL_REVIEW_REJECTED"
+                model_audit.update(_rejected_hypothesis_audit(exc.audit))
+                status = model_audit["status"]
             except Exception as exc:
                 model_audit["status"] = "MODEL_REQUEST_FAILED"
                 model_audit["failure_type"] = type(exc).__name__
