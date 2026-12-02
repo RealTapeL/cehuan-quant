@@ -32,11 +32,13 @@ ACCOUNTING_EVENT_CSV_COLUMNS = [
     "subscription_start_date", "subscription_end_date", "subscription_price_cny",
     "decision_policy", "decision_date", "subscription_fee_cny", "allocated_rights_shares",
     "allocation_evidence",
+    "review_basis", "review_evidence_reference", "time_evidence_basis", "time_evidence_reference",
 ]
 OPTIONAL_COMPATIBILITY_COLUMNS = (
     "tax_treatment", "payment_withholding_per_share_cny", "subscription_start_date",
     "subscription_end_date", "subscription_price_cny", "decision_policy", "decision_date",
     "subscription_fee_cny", "allocated_rights_shares", "allocation_evidence",
+    "review_basis", "review_evidence_reference", "time_evidence_basis", "time_evidence_reference",
 )
 ACCOUNTING_EVENT_TYPES = {"CASH_DIVIDEND", "CODE_CHANGE_1_TO_1", "SHARE_DISTRIBUTION", "RIGHTS_OFFERING"}
 SOURCE_REVIEW_COLUMNS = (
@@ -60,6 +62,37 @@ class AccountingEventBundle:
     rights_offering_decisions_by_event: dict[str, RightsOfferingDecision]
     source_audit: pd.DataFrame
     source_csv_sha256: str
+
+    @property
+    def formal_evidence_declaration_complete(self) -> bool:
+        """仅当每条事件均登记人工来源签认及已证实发布时间依据时返回 True。
+
+        该属性核验输入中登记的证据等级和引用，不验证审核人身份或引用材料内容；
+        正式回测当前仍由 CLI 单独禁止传入账务事件 CSV。
+        """
+        return bool(
+            not self.source_audit.empty
+            and self.source_audit["formal_evidence_declaration_complete"].astype(bool).all()
+        )
+
+
+def require_formal_accounting_event_evidence(bundle: AccountingEventBundle) -> None:
+    """拒绝证据等级不足的事件包用于正式路径。
+
+    参数：``bundle`` 为解析后的账务事件集合。
+    返回：全部事件达到登记的正式证据等级时返回 None。
+    异常：任一事件为旧格式、仅字段转录复核、仅公告日期时间上界或时点未知时抛出 ValueError。
+    """
+    if not bundle.formal_evidence_declaration_complete:
+        unready = []
+        if not bundle.source_audit.empty:
+            unready = bundle.source_audit.loc[
+                ~bundle.source_audit["formal_evidence_declaration_complete"].astype(bool), "event_id"
+            ].astype(str).tolist()
+        raise ValueError(
+            "公司行动事件未满足正式证据要求；需人工来源签认和已证实发布时间证据："
+            + (", ".join(unready) if unready else "无事件或缺少证据审计")
+        )
 
 
 def _text(value: object) -> str:
@@ -92,6 +125,8 @@ def read_accounting_event_csv(path: str | Path) -> AccountingEventBundle:
         return AccountingEventBundle((), {}, {}, {}, {}, pd.DataFrame(columns=[
             "event_id", "event_type", "source_id", "source_archive_file",
             "declared_sha256", "observed_sha256", "review_status", "reviewed_by", "reviewed_at",
+            "review_basis", "review_evidence_reference", "time_evidence_basis",
+            "time_evidence_reference", "formal_evidence_declaration_complete",
         ]), hashlib.sha256(raw_bytes).hexdigest())
     if frame["event_id"].eq("").any():
         raise ValueError("公司行动事件 event_id 不能为空")
@@ -113,6 +148,23 @@ def read_accounting_event_csv(path: str | Path) -> AccountingEventBundle:
     audits: list[dict[str, object]] = []
     for row in frame.to_dict(orient="records"):
         event_id = row["event_id"]
+        # 旧输入仍可用于研究诊断，但不能从历史 review_status 推导证据等级。
+        review_basis = row["review_basis"].upper() or "UNVERIFIED_LEGACY"
+        time_evidence_basis = row["time_evidence_basis"].upper() or "UNVERIFIED_LEGACY"
+        allowed_review_bases = {"FIELD_TRANSCRIPTION_REVIEW", "HUMAN_SOURCE_SIGNOFF", "UNVERIFIED_LEGACY"}
+        allowed_time_bases = {
+            "ANNOUNCEMENT_DATE_UPPER_BOUND", "VERIFIED_PUBLICATION_TIMESTAMP", "UNKNOWN", "UNVERIFIED_LEGACY",
+        }
+        if review_basis not in allowed_review_bases:
+            raise ValueError(f"{event_id} 的 review_basis 未知：{review_basis}")
+        if time_evidence_basis not in allowed_time_bases:
+            raise ValueError(f"{event_id} 的 time_evidence_basis 未知：{time_evidence_basis}")
+        review_reference = row["review_evidence_reference"]
+        time_reference = row["time_evidence_reference"]
+        if review_basis == "HUMAN_SOURCE_SIGNOFF" and not review_reference:
+            raise ValueError(f"{event_id} HUMAN_SOURCE_SIGNOFF 必须提供 review_evidence_reference")
+        if time_evidence_basis == "VERIFIED_PUBLICATION_TIMESTAMP" and not time_reference:
+            raise ValueError(f"{event_id} 已证实发布时间必须提供 time_evidence_reference")
         missing_source = [column for column in SOURCE_REVIEW_COLUMNS if not row[column]]
         if missing_source:
             raise ValueError(f"{event_id} 缺少来源/复核字段：" + ", ".join(missing_source))
@@ -298,6 +350,16 @@ def read_accounting_event_csv(path: str | Path) -> AccountingEventBundle:
             "review_status": row["review_status"],
             "reviewed_by": action_source.reviewed_by,
             "reviewed_at": action_source.reviewed_at.isoformat(),
+            "review_basis": review_basis,
+            "review_evidence_reference": review_reference or None,
+            "time_evidence_basis": time_evidence_basis,
+            "time_evidence_reference": time_reference or None,
+            "formal_evidence_declaration_complete": (
+                review_basis == "HUMAN_SOURCE_SIGNOFF"
+                and bool(review_reference)
+                and time_evidence_basis == "VERIFIED_PUBLICATION_TIMESTAMP"
+                and bool(time_reference)
+            ),
         })
 
     return AccountingEventBundle(

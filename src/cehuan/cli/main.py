@@ -1081,6 +1081,21 @@ def main(argv: list[str] | None = None) -> int:
                         raise ValueError(f"回测期间来源原件发生变化：{source['source_id']}；本次实验结果不予保存")
                 result["metrics"]["accounting_event_csv_sha256"] = accounting_event_bundle.source_csv_sha256
                 result["metrics"]["accounting_event_count"] = len(accounting_event_bundle.events)
+                source_audit = accounting_event_bundle.source_audit
+                result["metrics"]["accounting_event_evidence"] = {
+                    "formal_evidence_declaration_complete": accounting_event_bundle.formal_evidence_declaration_complete,
+                    "review_basis_counts": {
+                        str(key): int(value)
+                        for key, value in source_audit["review_basis"].value_counts().items()
+                    },
+                    "time_evidence_basis_counts": {
+                        str(key): int(value)
+                        for key, value in source_audit["time_evidence_basis"].value_counts().items()
+                    },
+                    "formal_evidence_blocked_event_ids": source_audit.loc[
+                        ~source_audit["formal_evidence_declaration_complete"].astype(bool), "event_id"
+                    ].astype(str).tolist(),
+                }
             if universe_summary is not None:
                 result["metrics"]["point_in_time_universe_audit"] = universe_summary
             if research_market_rules_path is not None and research_fee_schedule_path is not None:

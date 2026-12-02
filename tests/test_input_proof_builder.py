@@ -27,8 +27,10 @@ from cehuan.backtest.input_hashes import (
 )
 from cehuan.backtest.input_proof_builder import rebuild_checkpoint_input_proof
 from cehuan.backtest.incremental_inputs import audit_incremental_inputs
+from cehuan.accounting import ActionSource, CashDividendEvent
 from cehuan.config import DEFAULT_CONFIG, load_config
 from cehuan.data.canonical import BAR_COLUMNS, read_bars
+from cehuan.data.accounting_event_csv import ACCOUNTING_EVENT_CSV_COLUMNS, read_accounting_event_csv
 from cehuan.data.corporate_actions import CORPORATE_ACTION_COLUMNS, normalize_corporate_actions
 from cehuan.data.security_identity import IDENTITY_EVENT_COLUMNS, normalize_security_identity_events
 
@@ -227,6 +229,176 @@ def _event_proof(fixture, registry: Path | None = None):
         history_manifest_path=manifest,
         provenance_registry_path=registry,
     )
+
+
+def _accounting_event_proof_fixture(
+    tmp_path: Path,
+    *,
+    review_basis: str = "HUMAN_SOURCE_SIGNOFF",
+    time_basis: str = "ANNOUNCEMENT_DATE_UPPER_BOUND",
+):
+    """构造含单条分红事件的完整证明重建输入，全部来源均为合成夹具。"""
+    fixture = _fixture(tmp_path)
+    checkpoint, config_path, bars_path, calendar_path, identity_path, actions_path, manifest_path, rule_path, fees_path = fixture
+    source_path = tmp_path / "synthetic-dividend-notice.pdf"
+    source_path.write_bytes(b"synthetic dividend notice bytes")
+    source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    row = {column: "" for column in ACCOUNTING_EVENT_CSV_COLUMNS}
+    row.update({
+        "event_id": "synthetic-dividend-2025-01",
+        "event_type": "CASH_DIVIDEND",
+        "known_at_utc": "2025-01-03T08:00:00Z",
+        "symbol": "SH600001",
+        "record_date": "2025-01-10",
+        "ex_date": "2025-01-13",
+        "payable_date": "2025-01-17",
+        "gross_per_share_cny": "0.08",
+        "tax_cny": "0",
+        "source_id": "synthetic-dividend-source",
+        "source_url": "https://example.invalid/synthetic-dividend.pdf",
+        "source_sha256": source_hash,
+        "source_title": "Synthetic dividend notice",
+        "source_page_reference": "p. 1",
+        "source_archive_file": source_path.name,
+        "review_status": "REVIEWED",
+        "reviewed_by": "synthetic fixture reviewer",
+        "reviewed_at": "2026-12-02",
+        "review_basis": review_basis,
+        "review_evidence_reference": "synthetic-review-record",
+        "time_evidence_basis": time_basis,
+        "time_evidence_reference": "synthetic-date-only-record",
+    })
+    event_path = tmp_path / "accounting-events.csv"
+    pd.DataFrame([row], columns=ACCOUNTING_EVENT_CSV_COLUMNS).to_csv(event_path, index=False)
+    bundle = read_accounting_event_csv(event_path)
+    calendar = pd.read_csv(calendar_path)
+    rules = pd.read_csv(rule_path)
+    fees = pd.read_csv(fees_path)
+    result = run_backtest(
+        read_bars(bars_path), 100_000, load_config(config_path),
+        accounting_mode="ledger_v2",
+        security_identity_events=pd.DataFrame(columns=IDENTITY_EVENT_COLUMNS),
+        corporate_actions=pd.DataFrame(columns=CORPORATE_ACTION_COLUMNS),
+        market_rule_schedule=rules,
+        fee_schedule=fees,
+        accounting_events=bundle.events,
+        dividend_tax_cny_by_event=bundle.dividend_tax_cny_by_event,
+        trading_calendar=calendar,
+        source_data_path=bars_path,
+    )
+    checkpoint = result["backtest_checkpoint"]
+
+    def rebuild(registry_path: Path | None = None):
+        return rebuild_checkpoint_input_proof(
+            checkpoint,
+            config_path=config_path,
+            bars_path=bars_path,
+            calendar_path=calendar_path,
+            identity_events_path=identity_path,
+            corporate_actions_path=actions_path,
+            accounting_events_path=event_path,
+            market_rules_path=rule_path,
+            fees_path=fees_path,
+            history_manifest_path=manifest_path,
+            provenance_registry_path=registry_path,
+        )
+
+    return rebuild, source_path, source_hash
+
+
+def _write_accounting_registry(tmp_path: Path, proof: dict, source_path: Path, source_hash: str) -> Path:
+    """将合成事件证明行登记为来源匹配，用于核验 CSV 证据等级仍生效。"""
+    event = proof["inputs"]["events"][0]
+    path = tmp_path / "accounting-provenance.csv"
+    pd.DataFrame([{
+        "input_type": "ACCOUNTING_EVENT",
+        "row_id": event["event_id"],
+        "source_role": "primary",
+        "canonical_row_sha256": event["content_sha256"],
+        "source_id": "synthetic-dividend-source",
+        "source_file_path": source_path.name,
+        "source_file_sha256": source_hash,
+        "known_at_utc": "2025-01-03T08:00:00Z",
+        "known_at_evidence": "synthetic registry entry; CSV grade tested independently",
+        "review_status": "REVIEWED",
+        "reviewed_by": "synthetic registry reviewer",
+        "reviewed_at": "2026-12-02",
+    }]).to_csv(path, index=False)
+    return path
+
+
+def test_accounting_event_proof_keeps_csv_review_and_time_grades_independent(tmp_path):
+    """登记表与文件均匹配后，公告日期上界仍只留下未验证的时间状态。"""
+    rebuild, source_path, source_hash = _accounting_event_proof_fixture(
+        tmp_path,
+        review_basis="HUMAN_SOURCE_SIGNOFF",
+        time_basis="ANNOUNCEMENT_DATE_UPPER_BOUND",
+    )
+    original_proof, _ = rebuild()
+    registry_path = _write_accounting_registry(tmp_path, original_proof, source_path, source_hash)
+
+    proof, report = rebuild(registry_path)
+
+    audit = next(
+        row for row in report["provenance_rows"]
+        if row.get("input_type") == "ACCOUNTING_EVENT"
+    )
+    assert audit["row_status"] == "VERIFIED"
+    assert audit["source_file_sha256"] == source_hash
+    assert audit["review_basis"] == "HUMAN_SOURCE_SIGNOFF"
+    assert audit["review_status"] == "VERIFIED"
+    assert audit["time_evidence_basis"] == "ANNOUNCEMENT_DATE_UPPER_BOUND"
+    assert audit["known_at_status"] == "UNVERIFIED"
+    assert audit["known_at_utc"] is None
+    assert report["known_at_evidence_status"] == "UNVERIFIED"
+    assert proof["inputs"]["events"][0]["canonical_content"]["time_evidence_basis"] == (
+        "ANNOUNCEMENT_DATE_UPPER_BOUND"
+    )
+
+
+def test_transcription_review_does_not_downgrade_verified_time_but_is_unverified_review(tmp_path):
+    """字段转录复核只影响复核状态，不能改写独立核实的发布时间状态。"""
+    rebuild, source_path, source_hash = _accounting_event_proof_fixture(
+        tmp_path,
+        review_basis="FIELD_TRANSCRIPTION_REVIEW",
+        time_basis="VERIFIED_PUBLICATION_TIMESTAMP",
+    )
+    original_proof, _ = rebuild()
+    registry_path = _write_accounting_registry(tmp_path, original_proof, source_path, source_hash)
+
+    _, report = rebuild(registry_path)
+
+    audit = next(
+        row for row in report["provenance_rows"]
+        if row.get("input_type") == "ACCOUNTING_EVENT"
+    )
+    assert audit["row_status"] == "VERIFIED"
+    assert audit["review_basis"] == "FIELD_TRANSCRIPTION_REVIEW"
+    assert audit["review_status"] == "UNVERIFIED"
+    assert audit["time_evidence_basis"] == "VERIFIED_PUBLICATION_TIMESTAMP"
+    assert audit["known_at_status"] == "VERIFIED"
+    assert report["source_content_review_status"] == "UNVERIFIED"
+    assert report["known_at_evidence_status"] == "UNVERIFIED"  # 其他必需时点/截止依据仍未提供
+
+
+def test_accounting_event_proof_keeps_source_hash_conflict_failed(tmp_path):
+    """来源登记原件散列冲突在证明重建中仍为 FAILED。"""
+    rebuild, source_path, source_hash = _accounting_event_proof_fixture(tmp_path)
+    original_proof, _ = rebuild()
+    registry_path = _write_accounting_registry(tmp_path, original_proof, source_path, source_hash)
+    registry = pd.read_csv(registry_path, dtype=str, keep_default_na=False)
+    registry.loc[0, "source_file_sha256"] = "0" * 64
+    registry.to_csv(registry_path, index=False)
+
+    _, report = rebuild(registry_path)
+
+    audit = next(
+        row for row in report["provenance_rows"]
+        if row.get("input_type") == "ACCOUNTING_EVENT"
+    )
+    assert audit["row_status"] == "FAILED"
+    assert audit["known_at_status"] == "FAILED"
+    assert report["source_content_review_status"] == "FAILED"
 
 
 def _write_event_registry(tmp_path: Path, proof: dict, sources: dict[str, Path], *, review_status: str = "REVIEWED") -> Path:

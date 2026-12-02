@@ -61,7 +61,7 @@ uv run cehuan review \
 
 ## 公司行动事件 CSV 研究输入
 
-`examples/accounting_events_template.csv` 提供 `CASH_DIVIDEND`、`CODE_CHANGE_1_TO_1` 和 `SHARE_DISTRIBUTION` 的列结构，并含可选分红税务字段 `tax_treatment` 与 `payment_withholding_per_share_cny`。旧 CSV 没有这两列时仍按旧口径推断：给了 `tax_cny` 就是显式研究最终税额，没有则要求账户证据。`DEFERRED_BY_HOLDING_PERIOD` 必须留空最终 `tax_cny` 并提供发放日每股预扣金额。CLI 只允许这样接入研究账务引擎：
+`examples/accounting_events_template.csv` 提供 `CASH_DIVIDEND`、`CODE_CHANGE_1_TO_1`、`SHARE_DISTRIBUTION` 和配股事件列，并含分红税务及证据等级字段。`review_basis` 区分 `FIELD_TRANSCRIPTION_REVIEW`、`HUMAN_SOURCE_SIGNOFF` 和 `UNVERIFIED_LEGACY`；`time_evidence_basis` 区分 `ANNOUNCEMENT_DATE_UPPER_BOUND`、`VERIFIED_PUBLICATION_TIMESTAMP`、`UNKNOWN` 与旧输入未分级。字段转录核对不等同人工签认，公告日期形成的时间上界也不等同已证实发布时间。旧 CSV 缺少这些新增字段时仍可读取作研究诊断，但运行审计会标为 `UNVERIFIED_LEGACY`，不能满足正式证据门槛。登记的证据等级和引用不会自动验证审核人身份或材料内容。`DEFERRED_BY_HOLDING_PERIOD` 必须留空最终 `tax_cny` 并提供发放日每股预扣金额。CLI 只允许这样接入研究账务引擎：
 
 ```bash
 uv run cehuan backtest \
@@ -72,7 +72,7 @@ uv run cehuan backtest \
   --accounting-events data/private/diagnostic/accounting-events.csv
 ```
 
-每个事件行必须绑定本地归档原件、HTTPS 来源、SHA-256 和人工复核字段。适配器校验事件键、事件字段、点时日期、来源字段及归档原件字节散列，并把事件 CSV 散列和逐事件来源审计写入实验产物。它不会打开公告 URL、判断公告解释是否正确，也不证明事件覆盖完整。不得把合成示例或部分事件输入用于正式基线；`baseline_ready` 仍为 `NOT_READY`。
+每个事件行必须绑定本地归档原件、HTTPS 来源、SHA-256 和复核记录。适配器校验事件键、事件字段、点时日期、来源字段及归档原件字节散列，并把事件 CSV 散列、复核依据、时间依据和逐事件来源审计写入实验产物。正式证据要求人工来源签认及已证实发布时间证据两项同时满足；旧输入、字段转录复核、公告日时间上界或时点未知都会被拒绝。它不会打开公告 URL、判断公告解释是否正确，也不证明事件覆盖完整。不得把合成示例或部分事件输入用于正式基线；`baseline_ready` 仍为 `NOT_READY`。
 
 分红账本区分登记日权益、除息日应收、发放日现金和未来卖出税务。发放日没有预扣不能推导出未来税额为零。若采用递延税务状态，NAV 标为 `VALUED_WITH_UNRESOLVED_DIVIDEND_TAX`，税务口径为 `GROSS_CASH_EXCLUDING_UNRESOLVED_FUTURE_DIVIDEND_TAX`，并记录未决批次数；这是未扣除潜在后续税款的研究估值，不是净税后收益。账户到账实际预扣可由账本 API 通过 `actual_withheld_tax_cny` 加账户证据 ID/哈希登记；后续卖出税款只由账户证据过账，程序不计算税率。账本状态快照包含逐批次未决税务；真实账户导入适配器尚未实现。
 

@@ -541,6 +541,11 @@ def _accounting_event_rows(
             "first_impact_date": impact.isoformat(),
             "known_at_utc": _aware_utc(event.known_at_utc.isoformat()),
             "source_sha256": source.sha256,
+            # 两类证据分别纳入规范内容；旧 CSV 缺失等级时由适配器明确标为未核实。
+            "review_basis": source_by_id.get(event.event_id, {}).get("review_basis", "UNVERIFIED_LEGACY"),
+            "review_evidence_reference": source_by_id.get(event.event_id, {}).get("review_evidence_reference"),
+            "time_evidence_basis": source_by_id.get(event.event_id, {}).get("time_evidence_basis", "UNVERIFIED_LEGACY"),
+            "time_evidence_reference": source_by_id.get(event.event_id, {}).get("time_evidence_reference"),
             "dividend_tax_cny": (
                 None if event.event_id not in schedule.dividend_tax_cny
                 or schedule.dividend_tax_cny[event.event_id] is None
@@ -591,6 +596,44 @@ def _accounting_event_rows(
             registry, "ACCOUNTING_EVENT", event.event_id, canonical_sha, source.sha256, registry_path,
             _aware_utc(event.known_at_utc.isoformat()),
         )
+        # 来源登记只证明登记表与文件/规范行相符；事件 CSV 自己声明的证据等级
+        # 仍分别约束复核状态与可得时点状态，不能由登记表文字升级。
+        review_basis = str(source_row.get("review_basis") or "UNVERIFIED_LEGACY").upper()
+        time_basis = str(source_row.get("time_evidence_basis") or "UNVERIFIED_LEGACY").upper()
+        review_reference = source_row.get("review_evidence_reference")
+        time_reference = source_row.get("time_evidence_reference")
+        if provenance.get("row_status") != "FAILED":
+            registry_review_verified = provenance.get("review_status") == "VERIFIED"
+            registry_time_verified = provenance.get("known_at_status") == "VERIFIED"
+            provenance["review_status"] = (
+                "VERIFIED"
+                if review_basis == "HUMAN_SOURCE_SIGNOFF" and review_reference and registry_review_verified
+                else "UNVERIFIED"
+            )
+            provenance["known_at_status"] = (
+                "VERIFIED"
+                if time_basis == "VERIFIED_PUBLICATION_TIMESTAMP" and time_reference and registry_time_verified
+                else "UNVERIFIED"
+            )
+            if provenance["known_at_status"] != "VERIFIED":
+                provenance["known_at_utc"] = None
+                provenance["known_at_evidence"] = None
+        provenance["review_basis"] = review_basis
+        provenance["review_evidence_reference"] = review_reference or None
+        provenance["time_evidence_basis"] = time_basis
+        provenance["time_evidence_reference"] = time_reference or None
+        provenance["formal_evidence_declaration_complete"] = bool(
+            source_row.get("formal_evidence_declaration_complete", False)
+        )
+        if provenance.get("row_status") != "FAILED":
+            if provenance["review_status"] != "VERIFIED":
+                provenance.setdefault("issues", []).append(
+                    f"CSV review_basis={review_basis} 不满足人工来源签认等级"
+                )
+            if provenance["known_at_status"] != "VERIFIED":
+                provenance.setdefault("issues", []).append(
+                    f"CSV time_evidence_basis={time_basis} 不能证实精确发布时间"
+                )
         output.append(proof_row)
         audits.append({"input_type": "ACCOUNTING_EVENT", "row_id": event.event_id, **provenance})
     return output, audits
@@ -1182,7 +1225,7 @@ def rebuild_checkpoint_input_proof(
     all_known_statuses = [row.get("known_at_status", "UNVERIFIED") for row in provenance_audits]
     event_adapter_reviewed = bool(
         accounting_bundle is None or accounting_bundle.source_audit.empty
-        or accounting_bundle.source_audit["review_status"].astype(str).eq("REVIEWED").all()
+        or accounting_bundle.source_audit["formal_evidence_declaration_complete"].astype(bool).all()
     )
     accounting_parse_failed = any(
         row.get("input") == "accounting_events" and row.get("status") == "FAILED"

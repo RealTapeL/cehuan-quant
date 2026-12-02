@@ -9,7 +9,11 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from cehuan.data.accounting_event_csv import ACCOUNTING_EVENT_CSV_COLUMNS, read_accounting_event_csv
+from cehuan.data.accounting_event_csv import (
+    ACCOUNTING_EVENT_CSV_COLUMNS,
+    read_accounting_event_csv,
+    require_formal_accounting_event_evidence,
+)
 
 
 def _event_row(archive: Path) -> dict[str, str]:
@@ -60,6 +64,19 @@ def test_accounting_event_csv_rejects_source_hash_mismatch(tmp_path):
         read_accounting_event_csv(event_csv)
 
 
+def test_accounting_event_csv_rejects_rewritten_declared_source_hash(tmp_path):
+    """拒绝事件 CSV 中被改写的来源哈希，即使归档文件本身未变化。"""
+    archive = tmp_path / "notice.pdf"
+    archive.write_bytes(b"original")
+    row = _event_row(archive)
+    row["source_sha256"] = "0" * 64
+    event_csv = tmp_path / "events.csv"
+    pd.DataFrame([row], columns=ACCOUNTING_EVENT_CSV_COLUMNS).to_csv(event_csv, index=False)
+
+    with pytest.raises(ValueError, match="事件键与来源原件 SHA-256 不匹配"):
+        read_accounting_event_csv(event_csv)
+
+
 def test_accounting_event_csv_rejects_unreviewed_source(tmp_path):
     """验证账务事件CSV拒绝未复核来源。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 参数：`tmp_path`：pytest 提供的临时目录。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
     archive = tmp_path / "notice.pdf"
@@ -71,6 +88,81 @@ def test_accounting_event_csv_rejects_unreviewed_source(tmp_path):
 
     with pytest.raises(ValueError, match="必须为 REVIEWED"):
         read_accounting_event_csv(event_csv)
+
+
+def test_legacy_event_csv_remains_readable_but_formal_evidence_is_unverified(tmp_path):
+    """旧事件 CSV 可读取，但旧 review_status 不能满足正式证据门槛。"""
+    archive = tmp_path / "notice.pdf"
+    archive.write_bytes(b"legacy source")
+    row = _event_row(archive)
+    legacy_columns = [
+        column for column in ACCOUNTING_EVENT_CSV_COLUMNS
+        if column not in {"review_basis", "review_evidence_reference", "time_evidence_basis", "time_evidence_reference"}
+    ]
+    event_csv = tmp_path / "legacy-events.csv"
+    pd.DataFrame([row], columns=legacy_columns).to_csv(event_csv, index=False)
+
+    bundle = read_accounting_event_csv(event_csv)
+
+    assert len(bundle.events) == 1
+    audit = bundle.source_audit.iloc[0]
+    assert audit["review_status"] == "REVIEWED"
+    assert audit["review_basis"] == "UNVERIFIED_LEGACY"
+    assert audit["time_evidence_basis"] == "UNVERIFIED_LEGACY"
+    assert not audit["formal_evidence_declaration_complete"]
+    with pytest.raises(ValueError, match="未满足正式证据要求"):
+        require_formal_accounting_event_evidence(bundle)
+
+
+@pytest.mark.parametrize(
+    ("review_basis", "time_basis"),
+    [
+        ("FIELD_TRANSCRIPTION_REVIEW", "VERIFIED_PUBLICATION_TIMESTAMP"),
+        ("HUMAN_SOURCE_SIGNOFF", "ANNOUNCEMENT_DATE_UPPER_BOUND"),
+        ("HUMAN_SOURCE_SIGNOFF", "UNKNOWN"),
+    ],
+)
+def test_transcription_or_time_proxy_never_meets_formal_event_evidence(
+    tmp_path, review_basis, time_basis,
+):
+    """字段转录核对与公告日时间上界不能替代正式证据要求。"""
+    archive = tmp_path / "notice.pdf"
+    archive.write_bytes(b"dated source")
+    row = _event_row(archive)
+    row.update({
+        "review_basis": review_basis,
+        "review_evidence_reference": "synthetic review reference",
+        "time_evidence_basis": time_basis,
+        "time_evidence_reference": "synthetic time reference",
+    })
+    event_csv = tmp_path / "events.csv"
+    pd.DataFrame([row], columns=ACCOUNTING_EVENT_CSV_COLUMNS).to_csv(event_csv, index=False)
+
+    bundle = read_accounting_event_csv(event_csv)
+
+    assert not bundle.formal_evidence_declaration_complete
+    with pytest.raises(ValueError, match="未满足正式证据要求"):
+        require_formal_accounting_event_evidence(bundle)
+
+
+def test_human_review_and_verified_publication_time_are_independent_evidence_axes(tmp_path):
+    """人工来源签认与已证实发布时间必须分别登记。"""
+    archive = tmp_path / "notice.pdf"
+    archive.write_bytes(b"fully evidenced source")
+    row = _event_row(archive)
+    row.update({
+        "review_basis": "HUMAN_SOURCE_SIGNOFF",
+        "review_evidence_reference": "review-record-001",
+        "time_evidence_basis": "VERIFIED_PUBLICATION_TIMESTAMP",
+        "time_evidence_reference": "publisher-time-record-001",
+    })
+    event_csv = tmp_path / "events.csv"
+    pd.DataFrame([row], columns=ACCOUNTING_EVENT_CSV_COLUMNS).to_csv(event_csv, index=False)
+
+    bundle = read_accounting_event_csv(event_csv)
+
+    assert bundle.formal_evidence_declaration_complete
+    require_formal_accounting_event_evidence(bundle)
 
 
 def test_accounting_event_csv_reads_share_distribution_and_requires_all_event_dates(tmp_path):

@@ -263,6 +263,39 @@ def test_deferred_dividend_tax_tracks_lots_payment_cash_sales_and_account_reconc
     assert nav.unresolved_dividend_tax_count == 2
 
 
+def test_1000_share_dividend_settles_once_with_eighty_cny_and_future_tax_pending():
+    """1000 股分红只结算一次，现金增加 80 元、股份守恒且未来税待核。"""
+    holding = _lot("dividend-entitlement", shares=1000, basis="10000")
+    ledger = PortfolioLedger(Decimal("0"), positions=(holding,))
+    event = replace(
+        _dividend(), event_id="div-80", gross_per_share_cny=Decimal("0.08")
+    )
+    shares_before = sum(lot.total_shares for lot in ledger.positions)
+
+    ledger.record_cash_dividend(event, as_of=event.record_date)
+    ledger.accrue_cash_dividend(
+        event,
+        as_of=event.ex_date,
+        tax_cny=None,
+        tax_treatment="DEFERRED_BY_HOLDING_PERIOD",
+        payment_withholding_per_share_cny=Decimal("0"),
+    )
+    first = ledger.settle_receivable("dividend:div-80", settled_on=event.payable_date)
+    repeated = ledger.settle_receivable("dividend:div-80", settled_on=event.payable_date)
+
+    assert first == repeated
+    assert ledger.cash_cny == Decimal("80.00")
+    assert sum(lot.total_shares for lot in ledger.positions) == shares_before == 1000
+    receivable = next(item for item in ledger.receivables if item.event_id == event.event_id)
+    assert receivable.status == "SETTLED"
+    assert receivable.gross_cny == Decimal("80.00")
+    assert receivable.payment_withheld_tax_cny == Decimal("0.00")
+    tax_records = [item for item in ledger.dividend_tax_records if item.event_id == event.event_id]
+    assert len(tax_records) == 1
+    assert all(item.tax_status == "RECEIVED_TAX_PENDING" for item in tax_records)
+    assert all(item.final_tax_cny is None for item in tax_records)
+
+
 def test_no_holder_dividend_with_deferred_policy_creates_no_phantom_tax_state():
     """验证没有持有人分红带有递延政策创建没有虚假税款状态。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 无显式参数。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
     ledger = PortfolioLedger(Decimal("100"))
