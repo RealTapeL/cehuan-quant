@@ -183,7 +183,7 @@ def run_daily_paper_workflow(
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     session_factory: Callable[..., Any] = BaoStockSession,
 ) -> Path:
-    """执行一次固定池每日纸面流程：检查运行时点、串行采集 21 个开市日输入、封存哈希、经现有门控生成排名并构建研究简报。参数：output_root/pool/config/identity 指定输入与私有运行根目录，brief/agent 配置简报输出与模型配置，model_mode 必须显式选择；now/clock_fn 可注入时钟，session_factory 提供数据会话。返回：唯一运行目录。副作用：发起 BaoStock 请求并保存原始及规范输入；只有排名有效后模型选项才可能运行。异常/阻断：收盘等待时间、数据缺口或哈希变化会留存 NEEDS_DATA；不连券商。"""
+    """执行一次固定池每日纸面流程：北京时间 18:30 后先探测当日成员表及一只证券的原始/后复权行情，探测通过后复用响应并采集完整 21 开市日输入，再封存、排名和生成简报。参数：output_root/pool/config/identity 指定输入与私有运行根目录，brief/agent 配置简报输出与模型配置，model_mode 必须显式选择；now/clock_fn 可注入时钟，session_factory 提供数据会话。返回：唯一运行目录。副作用：发起 BaoStock 请求并保存原始及规范输入；只有排名有效后模型选项才可能运行。异常/阻断：18:30 前、预探测缺项、完整数据缺口或哈希变化都会留存 NEEDS_DATA；不连券商。"""
     if model_mode not in {"stub", "llm"}:
         raise ValueError("model_mode 必须显式为 stub 或 llm")
     local_value = now or clock_fn()
@@ -280,6 +280,7 @@ def run_daily_paper_workflow(
         "request_attempt_policy": "one serialized attempt per required endpoint; SDK retries disabled",
         "requests": {},
         "raw_responses": [],
+        "required_sessions": [],
         "blocking_reasons": blockers.copy(),
         "status": "CAPTURE_IN_PROGRESS",
         "rankings_generated": False,
@@ -291,9 +292,9 @@ def run_daily_paper_workflow(
     }
     _write_json(manifest, run_dir / "daily-run-manifest.json")
 
-    if local_now.time().replace(tzinfo=None) < time(15, 5):
-        blockers.append("当日 15:05 Asia/Shanghai 收盘数据等待时点尚未到；不抓取或回填上一交易日")
-        manifest["capture_gate"] = "BLOCKED_BEFORE_CLOSE"
+    if local_now.time().replace(tzinfo=None) < time(18, 30):
+        blockers.append("建议首跑时点为当日 18:30 Asia/Shanghai；等待时点尚未到，不抓取或回填上一交易日")
+        manifest["capture_gate"] = "BLOCKED_BEFORE_18_30"
         return _finish_blocked(run_dir, manifest, blockers, "NEEDS_DATA")
     if blockers:
         return _finish_blocked(run_dir, manifest, blockers, "NEEDS_DATA_INVALID_FIXED_INPUT")
@@ -304,6 +305,7 @@ def run_daily_paper_workflow(
     status_path = run_dir / "vendor-status.csv"
     raw_frames: dict[str, pd.DataFrame] = {}
     request_reasons: list[str] = []
+    full_capture_started = False
     session: Any | None = None
     try:
         session = session_factory(
@@ -325,16 +327,24 @@ def run_daily_paper_workflow(
                 retrieved = manifest["requests"]["calendar"]["completed_at_utc"]
                 calendar = normalize_baostock_calendar(calendar_raw, retrieved)
                 calendar.to_csv(calendar_path, index=False, lineterminator="\n")
-                opens = calendar.loc[calendar["is_open"].fillna(False), "trade_date"].astype(str).tolist()
-                if not opens or opens[-1] != signal_day.isoformat():
-                    request_reasons.append("BaoStock 日历未确认本机日期为当日开市日；禁止回退至上一日采集")
-                sessions = opens[-21:]
-                if len(sessions) != 21 or sessions[-1] != signal_day.isoformat():
-                    request_reasons.append(f"当日及此前 20 个开市日窗口不完整：取得 {len(sessions)} 个开市日")
-                manifest["required_sessions"] = sessions
+                open_days = calendar["is_open"].fillna(False)
+                opens = calendar.loc[open_days, "trade_date"].astype(str).tolist()
                 manifest["calendar_range"] = {"start": start_date, "end": signal_day.isoformat()}
+                if not opens or opens[-1] != signal_day.isoformat():
+                    today = calendar["trade_date"].astype(str).eq(signal_day.isoformat())
+                    closed_today = today & calendar["is_open"].eq(False).fillna(False)
+                    if closed_today.any():
+                        manifest["capture_gate"] = "BLOCKED_NON_TRADING_DAY"
+                        request_reasons.append("BaoStock 日历确认当日休市；跳过成员与行情采集")
+                    else:
+                        request_reasons.append("BaoStock 日历未确认本机日期为当日开市日；禁止回退至上一日采集")
+                else:
+                    sessions = opens[-21:]
+                    manifest["required_sessions"] = sessions
+                    if len(sessions) != 21:
+                        request_reasons.append(f"当日及此前 20 个开市日窗口不完整：取得 {len(sessions)} 个开市日")
                 if not request_reasons:
-                    _collect_daily_inputs(
+                    preflight_reasons = _probe_daily_readiness(
                         session=session,
                         manifest=manifest,
                         raw_dir=raw_dir,
@@ -344,46 +354,52 @@ def run_daily_paper_workflow(
                         signal_day=signal_day.isoformat(),
                         clock_fn=clock_fn,
                     )
+                    if preflight_reasons:
+                        request_reasons.extend(preflight_reasons)
+                    else:
+                        full_capture_started = True
+                        _collect_daily_inputs(
+                            session=session,
+                            manifest=manifest,
+                            raw_dir=raw_dir,
+                            raw_frames=raw_frames,
+                            symbols=pool_symbols,
+                            sessions=sessions,
+                            signal_day=signal_day.isoformat(),
+                            clock_fn=clock_fn,
+                        )
     except Exception as exc:
         request_reasons.append(f"BaoStock 会话或采集流程失败：{type(exc).__name__}")
         manifest["session_failure_type"] = type(exc).__name__
         request_log = getattr(session, "request_log", []) if session is not None else []
         manifest["session_request_log"] = _sanitize_request_log(request_log)
 
-    if request_reasons:
-        blockers.extend(request_reasons)
-    calendar_raw = raw_frames.get("calendar")
-    if calendar_path.is_file():
-        calendar = pd.read_csv(calendar_path, dtype=str, keep_default_na=False)
-    else:
-        calendar = pd.DataFrame()
-    sessions = manifest.get("required_sessions", [])
-    universe, bars, data_reasons = _build_daily_frames(
-        symbols=pool_symbols,
-        sessions=sessions,
-        raw_frames=raw_frames,
-        manifest=manifest,
-        raw_dir=raw_dir,
-    )
-    blockers.extend(data_reasons)
-    if not calendar.empty:
-        calendar.to_csv(calendar_path, index=False, lineterminator="\n")
-    if universe is not None:
-        universe.to_csv(universe_path, index=False, lineterminator="\n")
-        signal_status = _build_signal_status(
-            universe=universe,
+    blockers.extend(request_reasons)
+    if full_capture_started:
+        universe, bars, data_reasons = _build_daily_frames(
             symbols=pool_symbols,
-            signal_day=signal_day.isoformat(),
+            sessions=manifest["required_sessions"],
+            raw_frames=raw_frames,
             manifest=manifest,
+            raw_dir=raw_dir,
         )
-        signal_status.to_csv(status_path, index=False, lineterminator="\n")
-    if bars is not None and not bars.empty:
-        write_bars(bars, bars_path)
-    status_frame = pd.read_csv(status_path, dtype=str, keep_default_na=False) if status_path.is_file() else pd.DataFrame()
-    manifest["status_requests"] = _signal_status_requests(
-        pool_symbols, signal_day.isoformat(), manifest, status_frame,
-    )
-    manifest["price_requests"] = _adjusted_price_requests(pool_symbols, manifest)
+        blockers.extend(data_reasons)
+        if universe is not None:
+            universe.to_csv(universe_path, index=False, lineterminator="\n")
+            signal_status = _build_signal_status(
+                universe=universe,
+                symbols=pool_symbols,
+                signal_day=signal_day.isoformat(),
+                manifest=manifest,
+            )
+            signal_status.to_csv(status_path, index=False, lineterminator="\n")
+        if bars is not None and not bars.empty:
+            write_bars(bars, bars_path)
+        status_frame = pd.read_csv(status_path, dtype=str, keep_default_na=False) if status_path.is_file() else pd.DataFrame()
+        manifest["status_requests"] = _signal_status_requests(
+            pool_symbols, signal_day.isoformat(), manifest, status_frame,
+        )
+        manifest["price_requests"] = _adjusted_price_requests(pool_symbols, manifest)
     _seal_capture(
         run_dir=run_dir,
         manifest=manifest,
@@ -509,12 +525,84 @@ def _collect_daily_inputs(
     for symbol in symbols:
         _request(session, manifest, raw_dir, raw_frames, f"basic:{symbol}", lambda symbol=symbol: session.stock_basic(symbol), symbols, clock_fn)
     for day in sessions:
-        _request(session, manifest, raw_dir, raw_frames, f"membership:{day}", lambda day=day: session.all_stocks(day), symbols, clock_fn)
+        request_id = f"membership:{day}"
+        if request_id not in raw_frames:
+            _request(session, manifest, raw_dir, raw_frames, request_id, lambda day=day: session.all_stocks(day), symbols, clock_fn)
     start, end = sessions[0], sessions[-1]
     for symbol in symbols:
-        _request(session, manifest, raw_dir, raw_frames, f"bars_raw:{symbol}", lambda symbol=symbol: session.history(symbol, start, end, adjustflag="3", fields=RAW_HISTORY_FIELDS), symbols, clock_fn)
-        _request(session, manifest, raw_dir, raw_frames, f"bars_adjusted:{symbol}", lambda symbol=symbol: session.history(symbol, start, end, adjustflag="1", fields=RAW_HISTORY_FIELDS), symbols, clock_fn)
+        raw_id = f"bars_raw:{symbol}"
+        if raw_id not in raw_frames:
+            _request(session, manifest, raw_dir, raw_frames, raw_id, lambda symbol=symbol: session.history(symbol, start, end, adjustflag="3", fields=RAW_HISTORY_FIELDS), symbols, clock_fn)
+        adjusted_id = f"bars_adjusted:{symbol}"
+        if adjusted_id not in raw_frames:
+            _request(session, manifest, raw_dir, raw_frames, adjusted_id, lambda symbol=symbol: session.history(symbol, start, end, adjustflag="1", fields=RAW_HISTORY_FIELDS), symbols, clock_fn)
     manifest["signal_date"] = signal_day
+
+
+def _probe_daily_readiness(
+    *, session: Any, manifest: dict[str, Any], raw_dir: Path,
+    raw_frames: dict[str, pd.DataFrame], symbols: tuple[str, ...],
+    sessions: list[str], signal_day: str, clock_fn: Callable[[], datetime],
+) -> list[str]:
+    """在全量采集前用三项请求检查当日数据是否已就绪。
+
+    成员响应覆盖整个固定池；原始与后复权行情查询固定池首证券的 21 日窗口，
+    并分别检查信号日记录及正数收盘价。通过的原始响应留在 ``raw_frames``，
+    后续完整采集直接复用。返回逐项缺失原因；任一项不合格时调用方停止全量采集。
+    """
+    probe_symbol = symbols[0]
+    membership_id = f"membership:{signal_day}"
+    raw_id = f"bars_raw:{probe_symbol}"
+    adjusted_id = f"bars_adjusted:{probe_symbol}"
+    _request(
+        session, manifest, raw_dir, raw_frames, membership_id,
+        lambda: session.all_stocks(signal_day), symbols, clock_fn,
+    )
+    start, end = sessions[0], sessions[-1]
+    _request(
+        session, manifest, raw_dir, raw_frames, raw_id,
+        lambda: session.history(probe_symbol, start, end, adjustflag="3", fields=RAW_HISTORY_FIELDS),
+        symbols, clock_fn,
+    )
+    _request(
+        session, manifest, raw_dir, raw_frames, adjusted_id,
+        lambda: session.history(probe_symbol, start, end, adjustflag="1", fields=RAW_HISTORY_FIELDS),
+        symbols, clock_fn,
+    )
+
+    checks: list[dict[str, str]] = []
+    reasons: list[str] = []
+    for request_id, label in (
+        (membership_id, "当日固定池成员表"),
+        (raw_id, f"{probe_symbol} 当日未复权日线"),
+        (adjusted_id, f"{probe_symbol} 当日后复权日线"),
+    ):
+        info = manifest.get("requests", {}).get(request_id, {})
+        frame = raw_frames.get(request_id)
+        status = info.get("status", "MISSING_REQUEST")
+        reason = str(info.get("error_category") or status)
+        if status == "SUCCESS" and request_id.startswith("bars_"):
+            rows = frame.loc[frame["date"].astype(str).eq(signal_day)] if frame is not None else pd.DataFrame()
+            if len(rows) != 1:
+                status, reason = "MISSING_SIGNAL_DATE", f"信号日记录数为 {len(rows)}"
+            else:
+                close = pd.to_numeric(rows.iloc[0].get("close"), errors="coerce")
+                if pd.isna(close) or not math.isfinite(float(close)) or float(close) <= 0:
+                    status, reason = "INVALID_SIGNAL_CLOSE", "信号日收盘价缺失、非有限或非正数"
+        checks.append({"request_id": request_id, "item": label, "status": status, "reason": reason})
+        if status != "SUCCESS":
+            reasons.append(f"首轮数据探测缺少或无法确认{label}：{reason}")
+
+    manifest["readiness_probe"] = {
+        "status": "READY" if not reasons else "NEEDS_DATA",
+        "probe_symbol": probe_symbol,
+        "request_count": len(checks),
+        "checks": checks,
+        "responses_reused_for_full_capture": [] if reasons else [item["request_id"] for item in checks],
+        "policy": "先检查当日固定池成员表及固定池首只证券的 21 开市日未复权/后复权行情；三项全部通过后才开始完整采集。",
+    }
+    _write_json(manifest, raw_dir.parent.parent / "daily-run-manifest.json")
+    return reasons
 
 
 def _request(
@@ -838,7 +926,7 @@ def _seal_capture(
     manifest["capture_finished_at_utc"] = manifest["finished_at_utc"]
     manifest["captured_at_utc"] = manifest["finished_at_utc"]
     manifest["capture_finished_at_asia_shanghai"] = manifest["finished_at_asia_shanghai"]
-    manifest["signal_day_capture_interval"] = "SAME_DAY_AFTER_15_05_REQUIRED"
+    manifest["signal_day_capture_interval"] = "SAME_DAY_AFTER_18_30_REQUIRED"
     manifest["provider_published_at_utc"] = None
     manifest["provider_publication_evidence"] = "UNVERIFIED"
     manifest["trusted_external_timestamp"] = "UNVERIFIED"
@@ -901,6 +989,7 @@ def _write_daily_run_report(run_dir: Path, manifest: dict[str, Any]) -> None:
         f"- 状态：`{manifest.get('status')}`", f"- 研究/尝试日期：`{manifest.get('signal_date')}`",
         f"- 本机启动时间：`{manifest.get('started_at_asia_shanghai')}`",
         f"- 本机抓取完成时间：`{manifest.get('finished_at_asia_shanghai', 'UNKNOWN')}`",
+        f"- 建议首跑时点：北京时间 18:30；首轮数据探测：`{manifest.get('readiness_probe', {}).get('status', 'NOT_RUN')}`",
         f"- 来源：BaoStock；供应商发布时间：`{manifest.get('provider_publication_evidence', 'UNVERIFIED')}`",
         f"- 固定 10 只流程试运行池：`{', '.join(manifest.get('research_pool', {}).get('symbols', []))}`",
         f"- 21 开市日窗口：`{len(manifest.get('required_sessions', []))}` 日",

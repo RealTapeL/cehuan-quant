@@ -320,7 +320,7 @@ def _parser() -> argparse.ArgumentParser:
 
     daily_paper = subs.add_parser(
         "daily-paper-run",
-        help="收盘后为固定 10 只研究池采集 21 日输入、生成纸面排名并交给每日简报门控",
+        help="北京时间 18:30 后先探测当日输入，再为固定 10 只研究池采集 21 日数据并生成纸面排名",
     )
     daily_paper.add_argument("--pool", default="data/private/experiments/forward-small-20261106-akshare-v1/selected_pool.csv", help="固定 10 只流程试运行池；代码和顺序必须匹配已登记名单")
     daily_paper.add_argument("--config", default="configs/default.toml", help="只读当前基线配置；本命令不修改")

@@ -37,11 +37,15 @@ class _SyntheticBaoStock:
     """测试辅助类“_SyntheticBaoStock”，用于承载合成BaoStock股票相关的合成状态或模拟行为；对象仅在当前测试过程中使用，不代表真实供应商或账户对象。"""
     package_version = "synthetic-test-only"
 
-    def __init__(self, *, dates: list[str], omit_signal_member: bool = False, **kwargs: Any) -> None:
+    def __init__(
+        self, *, dates: list[str], omit_signal_member: bool = False,
+        call_log: list[tuple[Any, ...]] | None = None, **kwargs: Any,
+    ) -> None:
         """初始化测试辅助对象`_SyntheticBaoStock`的状态；参数提供模拟响应或夹具字段，不触发真实外部操作。"""
         self.dates = dates
         self.omit_signal_member = omit_signal_member
         self.request_log: list[dict[str, Any]] = []
+        self.call_log = call_log if call_log is not None else []
 
     def __enter__(self) -> "_SyntheticBaoStock":
         """实现测试替身_SyntheticBaoStock的进入行为；用于控制被测代码与断言，不访问真实服务。 返回：'_SyntheticBaoStock'，供调用处构造夹具或断言复用。"""
@@ -53,10 +57,12 @@ class _SyntheticBaoStock:
 
     def trade_calendar(self, start_date: str, end_date: str) -> pd.DataFrame:
         """实现测试替身_SyntheticBaoStock的交易日历行为；用于控制被测代码与断言，不访问真实服务。 参数：`start_date`：代码标识“start”（含义待核实）日期场景输入；`end_date`：结束日期场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
+        self.call_log.append(("calendar", start_date, end_date))
         return pd.DataFrame({"calendar_date": self.dates, "is_trading_day": ["1"] * len(self.dates)})
 
     def stock_basic(self, symbol: str) -> pd.DataFrame:
         """实现测试替身_SyntheticBaoStock的股票基础资料行为；用于控制被测代码与断言，不访问真实服务。 参数：`symbol`：证券代码场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
+        self.call_log.append(("basic", symbol))
         code = f"{symbol[:2].lower()}.{symbol[2:]}"
         return pd.DataFrame([{
             "code": code, "code_name": symbol, "ipoDate": "2010-01-01", "outDate": "", "type": "1",
@@ -64,6 +70,7 @@ class _SyntheticBaoStock:
 
     def all_stocks(self, day: str) -> pd.DataFrame:
         """实现测试替身_SyntheticBaoStock的全部股票行为；用于控制被测代码与断言，不访问真实服务。 参数：`day`：日场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
+        self.call_log.append(("membership", day))
         symbols = list(FIXED_SYMBOLS)
         if self.omit_signal_member and day == SIGNAL_DATE:
             symbols = symbols[:-1]
@@ -77,6 +84,7 @@ class _SyntheticBaoStock:
         self, symbol: str, start_date: str, end_date: str, adjustflag: str, fields: str,
     ) -> pd.DataFrame:
         """实现测试替身_SyntheticBaoStock的历史行为；用于控制被测代码与断言，不访问真实服务。 参数：`symbol`：证券代码场景输入；`start_date`：代码标识“start”（含义待核实）日期场景输入；`end_date`：结束日期场景输入；`adjustflag`：代码标识“adjustflag”（含义待核实）场景输入；`fields`：字段场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
+        self.call_log.append(("history", symbol, start_date, end_date, adjustflag))
         code = f"{symbol[:2].lower()}.{symbol[2:]}"
         slope = 0.08 + 0.005 * FIXED_SYMBOLS.index(symbol)
         rows = []
@@ -119,13 +127,14 @@ def _run(
     pool, config, identity = _inputs(root / "inputs")
     dates = pd.bdate_range(end=SIGNAL_DATE, periods=21).strftime("%Y-%m-%d").tolist()
     factory_arguments: list[dict[str, Any]] = []
+    call_log: list[tuple[Any, ...]] = []
 
     def factory(**kwargs: Any) -> _SyntheticBaoStock:
         """实现测试替身_run的工厂行为；用于控制被测代码与断言，不访问真实服务。 参数：`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回：_SyntheticBaoStock，供调用处构造夹具或断言复用。"""
         factory_arguments.append(kwargs)
-        return _SyntheticBaoStock(dates=dates, omit_signal_member=omit_signal_member, **kwargs)
+        return _SyntheticBaoStock(dates=dates, omit_signal_member=omit_signal_member, call_log=call_log, **kwargs)
 
-    start = datetime(2026, 11, 20, 16, 0, tzinfo=SHANGHAI)
+    start = datetime(2026, 11, 20, 18, 30, tzinfo=SHANGHAI)
     run_dir = daily_paper_run.run_daily_paper_workflow(
         output_root=root / "data" / "private" / "daily-paper-runs",
         pool_path=pool,
@@ -137,6 +146,7 @@ def _run(
         clock_fn=_clock(start),
         session_factory=factory,
     )
+    factory_arguments[0]["call_log"] = call_log
     return run_dir, factory_arguments
 
 
@@ -190,6 +200,18 @@ def test_daily_paper_workflow_synthetic_capture_rank_and_brief(tmp_path: Path, m
     assert manifest["broker_connected"] is False
     assert manifest["formal_baseline"] == "NOT_READY"
     assert capture["state_window_row_count"] == len(FIXED_SYMBOLS) * 21
+    assert capture["readiness_probe"]["status"] == "READY"
+    assert capture["readiness_probe"]["request_count"] == 3
+    assert set(capture["readiness_probe"]["responses_reused_for_full_capture"]) == {
+        f"membership:{SIGNAL_DATE}",
+        f"bars_raw:{FIXED_SYMBOLS[0]}",
+        f"bars_adjusted:{FIXED_SYMBOLS[0]}",
+    }
+    assert len(capture["requests"]) == 52  # 三项探测响应被完整采集复用，没有重复请求。
+    call_log = factory_arguments[0]["call_log"]
+    assert sum(call[:2] == ("membership", SIGNAL_DATE) for call in call_log) == 1
+    assert sum(call[0] == "history" and call[1] == FIXED_SYMBOLS[0] and call[4] == "3" for call in call_log) == 1
+    assert sum(call[0] == "history" and call[1] == FIXED_SYMBOLS[0] and call[4] == "1" for call in call_log) == 1
     assert len(capture["status_requests"]) == len(FIXED_SYMBOLS)
     assert len(capture["price_requests"]) == len(FIXED_SYMBOLS)
     assert ranking_manifest["status"] in {"CAPTURED", "CAPTURED_WITH_EXCLUSIONS"}
@@ -213,6 +235,11 @@ def test_incomplete_member_response_blocks_ranking_and_model(tmp_path: Path, mon
     assert capture["status"] == "NEEDS_DATA"
     assert capture["requests"][f"membership:{SIGNAL_DATE}"]["status"] == "FAILED_VALIDATION"
     assert "INCOMPLETE_MEMBER_RESPONSE_UNKNOWN" in capture["requests"][f"membership:{SIGNAL_DATE}"]["error_category"]
+    assert capture["readiness_probe"]["status"] == "NEEDS_DATA"
+    assert len(capture["requests"]) == 4  # 日历加三项探测；没有开始全量采集。
+    assert not any(request_id.startswith("basic:") for request_id in capture["requests"])
+    assert not any(request_id.startswith("membership:") and request_id != f"membership:{SIGNAL_DATE}" for request_id in capture["requests"])
+    assert any("当日固定池成员表" in reason for reason in capture["blocking_reasons"])
     assert not (run_dir / "ranking" / "paper-ranking-manifest.json").exists()
     assert not list((tmp_path / "outputs" / "daily-briefs").glob("*/brief-manifest.json"))
 
@@ -231,7 +258,7 @@ def test_empty_history_responses_are_sealed_as_needs_data(tmp_path: Path, monkey
         ) -> pd.DataFrame:
             return pd.DataFrame(columns=fields.split(","))
 
-    start = datetime(2026, 11, 20, 16, 0, tzinfo=SHANGHAI)
+    start = datetime(2026, 11, 20, 18, 30, tzinfo=SHANGHAI)
     run_dir = daily_paper_run.run_daily_paper_workflow(
         output_root=tmp_path / "data" / "private" / "daily-paper-runs",
         pool_path=pool,
@@ -253,7 +280,10 @@ def test_empty_history_responses_are_sealed_as_needs_data(tmp_path: Path, monkey
 
     assert manifest["status"] == capture["status"] == capture["capture_manifest_status"] == "NEEDS_DATA"
     assert manifest["finished_at_utc"] == capture["finished_at_utc"]
-    assert any("未形成任何有效规范行情" in item for item in manifest["blocking_reasons"])
+    assert any("当日未复权日线" in item or "当日后复权日线" in item for item in manifest["blocking_reasons"])
+    assert capture["readiness_probe"]["status"] == "NEEDS_DATA"
+    assert len(capture["requests"]) == 4  # 两条行情探测为空后封存，不抓其余 9 只证券。
+    assert capture["readiness_probe"]["responses_reused_for_full_capture"] == []
     assert any(item["status"] == "FAILED_VALIDATION" for item in capture["requests"].values())
     assert capture_seal["capture_manifest_sha256"] == daily_paper_run._sha(capture_path)
     assert capture["raw_response_sha256"] == {
@@ -268,18 +298,18 @@ def test_empty_history_responses_are_sealed_as_needs_data(tmp_path: Path, monkey
     assert not list((tmp_path / "outputs" / "daily-briefs").glob("*/brief-manifest.json"))
 
 
-def test_before_close_is_needs_data_without_provider_or_model_request(tmp_path: Path, monkeypatch) -> None:
-    """验证之前收盘需要数据缺少供应商或模型请求。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 参数：`tmp_path`：pytest 提供的临时目录；`monkeypatch`：pytest 提供的环境/属性替换工具。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
+def test_before_1830_is_needs_data_without_provider_or_model_request(tmp_path: Path, monkeypatch) -> None:
+    """验证建议首跑时点之前不发起供应商或模型请求。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 参数：`tmp_path`：pytest 提供的临时目录；`monkeypatch`：pytest 提供的环境/属性替换工具。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
     monkeypatch.setattr(daily_paper_run, "REPO_ROOT", tmp_path)
     pool, config, identity = _inputs(tmp_path / "inputs")
     called = []
 
     def forbidden_session(**kwargs: Any):
-        """实现测试替身test_before_close_is_needs_data_without_provider_or_model_request的禁止交易日行为；用于控制被测代码与断言，不访问真实服务。 参数：`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回值供调用处构造夹具或断言复用。"""
+        """实现测试替身test_before_1830_is_needs_data_without_provider_or_model_request的禁止交易日行为；用于控制被测代码与断言，不访问真实服务。 参数：`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回值供调用处构造夹具或断言复用。"""
         called.append(kwargs)
-        raise AssertionError("pre-close gate must not open BaoStock")
+        raise AssertionError("pre-18:30 gate must not open BaoStock")
 
-    now = datetime(2026, 11, 20, 14, 59, tzinfo=SHANGHAI)
+    now = datetime(2026, 11, 20, 18, 29, tzinfo=SHANGHAI)
     run_dir = daily_paper_run.run_daily_paper_workflow(
         output_root=tmp_path / "data" / "private" / "daily-paper-runs",
         pool_path=pool,
@@ -293,43 +323,31 @@ def test_before_close_is_needs_data_without_provider_or_model_request(tmp_path: 
     manifest = json.loads((run_dir / "daily-run-manifest.json").read_text(encoding="utf-8"))
 
     assert manifest["status"] == "NEEDS_DATA"
-    assert manifest["capture_gate"] == "BLOCKED_BEFORE_CLOSE"
+    assert manifest["capture_gate"] == "BLOCKED_BEFORE_18_30"
     assert manifest["requests"] == {}
     assert manifest["rankings_generated"] is False
     assert manifest["model_calls"] == 0
     assert not called
 
 
-def test_calendar_not_confirming_signal_day_blocks_before_price_capture(tmp_path: Path, monkeypatch) -> None:
-    """验证日历不确认信号日阻断之前价格采集。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 参数：`tmp_path`：pytest 提供的临时目录；`monkeypatch`：pytest 提供的环境/属性替换工具。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
+@pytest.mark.parametrize("explicitly_closed", [False, True])
+def test_calendar_not_confirming_signal_day_blocks_before_price_capture(
+    tmp_path: Path, monkeypatch, explicitly_closed: bool,
+) -> None:
+    """日历未确认开市时只封存日历，即使此前已有完整的 21 个开市日。"""
     monkeypatch.setattr(daily_paper_run, "REPO_ROOT", tmp_path)
     pool, config, identity = _inputs(tmp_path / "inputs")
-    sessions = pd.bdate_range(end=SIGNAL_DATE, periods=21).strftime("%Y-%m-%d").tolist()
-    sessions = sessions[:-1]
-    calls: list[str] = []
+    sessions = pd.bdate_range(end=SIGNAL_DATE, periods=22).strftime("%Y-%m-%d").tolist()[:-1]
+    calls: list[tuple[Any, ...]] = []
 
-    class StaleCalendarBaoStock(_SyntheticBaoStock):
-        """测试辅助类“StaleCalendarBaoStock”，用于承载过期日历BaoStock股票相关的合成状态或模拟行为；对象仅在当前测试过程中使用，不代表真实供应商或账户对象。"""
+    class ClosedCalendarBaoStock(_SyntheticBaoStock):
         def trade_calendar(self, start_date: str, end_date: str) -> pd.DataFrame:
-            """实现测试替身StaleCalendarBaoStock的交易日历行为；用于控制被测代码与断言，不访问真实服务。 参数：`start_date`：代码标识“start”（含义待核实）日期场景输入；`end_date`：结束日期场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
-            calls.append("calendar")
-            return super().trade_calendar(start_date, end_date)
+            frame = super().trade_calendar(start_date, end_date)
+            if explicitly_closed:
+                frame.loc[len(frame)] = [SIGNAL_DATE, "0"]
+            return frame
 
-        def stock_basic(self, symbol: str) -> pd.DataFrame:
-            """实现测试替身StaleCalendarBaoStock的股票基础资料行为；用于控制被测代码与断言，不访问真实服务。 参数：`symbol`：证券代码场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
-            calls.append(f"basic:{symbol}")
-            return super().stock_basic(symbol)
-
-        def history(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
-            """实现测试替身StaleCalendarBaoStock的历史行为；用于控制被测代码与断言，不访问真实服务。 参数：`*args`：参数场景输入；`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
-            calls.append("history")
-            return super().history(*args, **kwargs)
-
-    def factory(**kwargs: Any) -> StaleCalendarBaoStock:
-        """实现测试替身test_calendar_not_confirming_signal_day_blocks_before_price_capture的工厂行为；用于控制被测代码与断言，不访问真实服务。 参数：`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回：StaleCalendarBaoStock，供调用处构造夹具或断言复用。"""
-        return StaleCalendarBaoStock(dates=sessions, **kwargs)
-
-    start = datetime(2026, 11, 20, 16, 0, tzinfo=SHANGHAI)
+    start = datetime(2026, 11, 20, 18, 30, tzinfo=SHANGHAI)
     run_dir = daily_paper_run.run_daily_paper_workflow(
         output_root=tmp_path / "data" / "private" / "daily-paper-runs",
         pool_path=pool,
@@ -339,16 +357,29 @@ def test_calendar_not_confirming_signal_day_blocks_before_price_capture(tmp_path
         model_mode="llm",
         now=start,
         clock_fn=_clock(start),
-        session_factory=factory,
+        session_factory=lambda **kwargs: ClosedCalendarBaoStock(dates=sessions, call_log=calls, **kwargs),
     )
     manifest = json.loads((run_dir / "daily-run-manifest.json").read_text(encoding="utf-8"))
+    capture_path = run_dir / "capture-manifest.json"
+    capture = json.loads(capture_path.read_text(encoding="utf-8"))
 
-    assert manifest["status"] == "NEEDS_DATA"
+    assert manifest["status"] == capture["capture_manifest_status"] == "NEEDS_DATA"
     assert list(manifest["requests"]) == ["calendar"]
-    assert calls == ["calendar"]
+    assert [call[0] for call in calls] == ["calendar"]
+    assert not manifest["required_sessions"]
+    assert "readiness_probe" not in manifest
+    assert not (run_dir / "point-in-time-universe.csv").exists()
+    assert not (run_dir / "vendor-status.csv").exists()
     assert manifest["rankings_generated"] is False
     assert manifest["model_calls"] == 0
-    assert any("未确认本机日期为当日开市日" in reason for reason in manifest["blocking_reasons"])
+    assert set(capture["file_sha256"]) == {"calendar"}
+    reason = (
+        "BaoStock 日历确认当日休市；跳过成员与行情采集" if explicitly_closed
+        else "BaoStock 日历未确认本机日期为当日开市日；禁止回退至上一日采集"
+    )
+    assert manifest["blocking_reasons"] == capture["blocking_reasons"] == [reason]
+    if explicitly_closed:
+        assert manifest["capture_gate"] == "BLOCKED_NON_TRADING_DAY"
 
 
 def test_modified_raw_response_hash_blocks_ranking_and_model(tmp_path: Path, monkeypatch) -> None:
@@ -371,7 +402,7 @@ def test_modified_raw_response_hash_blocks_ranking_and_model(tmp_path: Path, mon
 
     monkeypatch.setattr(daily_paper_run, "_request", mutate_sealed_source)
     dates = pd.bdate_range(end=SIGNAL_DATE, periods=21).strftime("%Y-%m-%d").tolist()
-    start = datetime(2026, 11, 20, 16, 0, tzinfo=SHANGHAI)
+    start = datetime(2026, 11, 20, 18, 30, tzinfo=SHANGHAI)
     run_dir = daily_paper_run.run_daily_paper_workflow(
         output_root=tmp_path / "data" / "private" / "daily-paper-runs",
         pool_path=pool,
