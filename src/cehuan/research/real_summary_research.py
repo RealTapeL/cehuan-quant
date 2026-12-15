@@ -13,9 +13,8 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from cehuan.research.controlled_experiments import (
-    SUPPORTED_HYPOTHESIS_PATHS,
-    _apply_one_change,
     build_experiment_capabilities,
+    review_research_proposal,
 )
 from cehuan.research.real_market_summary import (
     REPO_ROOT,
@@ -161,43 +160,6 @@ def _build_agent_input(summary: dict[str, Any], summary_digest: str, config: dic
         "experiment_capabilities": capabilities,
         "market_research_summary": _summary_for_agent(summary, summary_digest),
     })
-
-
-def _proposal_review(hypothesis: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
-    """对模型假设做程序侧受控实验能力检查。参数：hypothesis 为已校验提案，config 为冻结策略配置。返回：可实现/待实现/拒绝状态和原因；不修改配置、不运行回测。"""
-    changes = hypothesis["proposed_changes"]
-    if len(changes) != 1:
-        return {
-            "status": "REJECTED_CHANGE_COUNT",
-            "items": [{"status": "REJECTED", "reason": "本阶段只接受一项可检验改动。"}],
-        }
-    change = changes[0]
-    path = change["config_path"]
-    if path not in SUPPORTED_HYPOTHESIS_PATHS:
-        return {
-            "status": "PENDING_IMPLEMENTATION",
-            "items": [{
-                "config_path": path,
-                "status": "PENDING_IMPLEMENTATION",
-                "reason": "该参数/规则不在受控实验器支持清单；没有被应用或执行。",
-            }],
-        }
-    _, reason = _apply_one_change(config, change)
-    if reason:
-        return {
-            "status": "REJECTED_SUPPORTED_PARAMETER_CHANGE",
-            "items": [{"config_path": path, "status": "REJECTED", "reason": reason}],
-        }
-    return {
-        "status": "VALIDATED_PROPOSAL_NOT_EXECUTED",
-        "items": [{
-            "config_path": path,
-            "current_value": change.get("current_value"),
-            "proposed_value": change.get("proposed_value"),
-            "status": "VALIDATED_PROPOSAL_ONLY",
-            "reason": "通过受控参数范围校验；没有改动有效策略，也没有运行回测。",
-        }],
-    }
 
 
 def _report(summary: dict[str, Any], hypothesis: dict[str, Any] | None, proposal: dict[str, Any] | None,
@@ -443,7 +405,7 @@ def run_real_summary_research(*, output_root: str | Path = "outputs/real-market-
             provider_audit["call_count"] = int(model_audit["attempt_count"])
             provider_audit["usage"] = model_audit.get("response_usage")
             _record_usage(provider_audit, model_audit)
-            proposal = _proposal_review(hypothesis, config)
+            proposal = review_research_proposal(hypothesis, config)
             if proposal["status"] == "REJECTED_CHANGE_COUNT":
                 provider_audit["hypothesis_status"] = "REJECTED_CHANGE_COUNT"
                 model_status = "MODEL_OUTPUT_REJECTED_PARAMETER_VALIDATION"

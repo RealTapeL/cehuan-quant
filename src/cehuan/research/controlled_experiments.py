@@ -89,6 +89,47 @@ def _apply_one_change(baseline_config: dict[str, Any], change: dict[str, Any]) -
     return candidate, None
 
 
+def review_research_proposal(hypothesis: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """检查单项研究提案能否映射到受控参数，不执行实验或修改基线配置。
+
+    不支持的规则保留待实现；已支持参数仍由同模块的配置映射器校验
+    当前值、类型和范围，避免报告入口各自实现一套准入规则。
+    """
+    changes = hypothesis["proposed_changes"]
+    if len(changes) != 1:
+        return {
+            "status": "REJECTED_CHANGE_COUNT",
+            "items": [{"status": "REJECTED", "reason": "本阶段只接受一项可检验改动。"}],
+        }
+    change = changes[0]
+    path = change["config_path"]
+    if path not in SUPPORTED_HYPOTHESIS_PATHS:
+        return {
+            "status": "PENDING_IMPLEMENTATION",
+            "items": [{
+                "config_path": path,
+                "status": "PENDING_IMPLEMENTATION",
+                "reason": "该参数/规则不在受控实验器支持清单；没有被应用或执行。",
+            }],
+        }
+    _, reason = _apply_one_change(config, change)
+    if reason:
+        return {
+            "status": "REJECTED_SUPPORTED_PARAMETER_CHANGE",
+            "items": [{"config_path": path, "status": "REJECTED", "reason": reason}],
+        }
+    return {
+        "status": "VALIDATED_PROPOSAL_NOT_EXECUTED",
+        "items": [{
+            "config_path": path,
+            "current_value": change.get("current_value"),
+            "proposed_value": change.get("proposed_value"),
+            "status": "VALIDATED_PROPOSAL_ONLY",
+            "reason": "通过受控参数范围校验；没有改动有效策略，也没有运行回测。",
+        }],
+    }
+
+
 def run_candidate_experiment(
     *,
     run_dir: Path,

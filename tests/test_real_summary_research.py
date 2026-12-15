@@ -9,11 +9,11 @@ from pathlib import Path
 import pytest
 
 from cehuan.config import load_config
+from cehuan.research.controlled_experiments import review_research_proposal
 from cehuan.research.real_summary_research import (
     REAL_SUMMARY_CLASSIFICATION,
     _build_agent_input,
     _load_frozen_summary,
-    _proposal_review,
 )
 from cehuan.research.research_agent import (
     ModelReply,
@@ -154,7 +154,7 @@ def test_real_hypothesis_requires_exact_summary_fact_binding():
     assert hypothesis["status"] == "NEEDS_DATA"
     assert hypothesis["evidence"][0]["source_fact_id"] == "TEST_REAL_FACT"
     assert audit["attempt_count"] == 1
-    assert _proposal_review(hypothesis, load_config())["status"] == "VALIDATED_PROPOSAL_NOT_EXECUTED"
+    assert review_research_proposal(hypothesis, load_config())["status"] == "VALIDATED_PROPOSAL_NOT_EXECUTED"
 
     invalid_model = DeterministicTestModel("b" * 64)
     with pytest.raises(ResearchHypothesisRejected, match="真实行情摘要 evidence 校验失败"):
@@ -172,9 +172,20 @@ def test_unsupported_rule_proposal_is_explicitly_pending_implementation():
     """验证不支持规则提案明确地待处理实现。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 无显式参数。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
     hypothesis = _hypothesis(FAKE_SUMMARY_SHA256, "test")
     hypothesis["proposed_changes"][0]["config_path"] = "strategy.unimplemented_rule"
-    result = _proposal_review(hypothesis, load_config())
+    result = review_research_proposal(hypothesis, load_config())
     assert result["status"] == "PENDING_IMPLEMENTATION"
     assert result["items"][0]["status"] == "PENDING_IMPLEMENTATION"
+
+
+def test_public_proposal_review_rejects_stale_value_without_mutating_config():
+    """研究摘要与每日简报共用的公开入口仍须核对冻结参数当前值。"""
+    config = load_config()
+    original = config["strategy"]["lookback_sessions"]
+    hypothesis = _hypothesis(FAKE_SUMMARY_SHA256, "test")
+    hypothesis["proposed_changes"][0]["current_value"] = original + 1
+    result = review_research_proposal(hypothesis, config)
+    assert result["status"] == "REJECTED_SUPPORTED_PARAMETER_CHANGE"
+    assert config["strategy"]["lookback_sessions"] == original
 
 
 def test_frozen_summary_rechecks_all_source_hashes_before_reuse(tmp_path: Path):

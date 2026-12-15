@@ -16,9 +16,8 @@ import pandas as pd
 
 from cehuan.config import load_config
 from cehuan.data.calendar import normalize_trading_calendar
-from cehuan.research.controlled_experiments import build_experiment_capabilities
+from cehuan.research.controlled_experiments import build_experiment_capabilities, review_research_proposal
 from cehuan.research.paper_ranking_review import build_paper_ranking_facts
-from cehuan.research.real_summary_research import _proposal_review
 from cehuan.research.research_cycle import _read_settings
 from cehuan.research.research_agent import (
     ModelReply,
@@ -620,7 +619,7 @@ def run_daily_research_brief(
                         "status": "HYPOTHESIS_VALIDATED",
                     })
                     if model_mode == "llm":
-                        proposal_review = _proposal_review(hypothesis, load_config(config_file))
+                        proposal_review = review_research_proposal(hypothesis, load_config(config_file))
                         status = "COMPLETED_REAL_LLM_NEEDS_DATA"
                     else:
                         proposal_review = {"status": "STUB_FLOW_ONLY_NOT_LLM", "items": []}
