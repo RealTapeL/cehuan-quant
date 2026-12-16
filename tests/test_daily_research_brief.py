@@ -15,6 +15,7 @@ from cehuan.config import load_config
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.research.controlled_experiments import build_experiment_capabilities
 from cehuan.research.daily_research_brief import (
+    _fixed_pool_daily_rows,
     _report_markdown,
     _rejected_hypothesis_audit,
     _scan_incomplete_ranking_statuses,
@@ -177,6 +178,15 @@ def test_synthetic_agent_and_brief_renderer_are_explicitly_stubbed(tmp_path: Pat
         "data_capture": {"price_sources": ["synthetic"], "status_source": "synthetic", "local_capture_interval": ["UNKNOWN", "UNKNOWN"], "provider_publication_time": "UNVERIFIED"},
         "limitations": ["仅为合成流程验证，不代表真实行情或策略结论。"],
         "evidence_catalog": {},
+        "fixed_pool_daily_table": {
+            "previous_valid_brief": {"signal_date": "2026-11-19", "report_path": "previous.md"},
+            "rows": [{
+                "symbol": "SH600000", "pool_status": "STOCK_MEMBER", "listed": "是", "st": "否",
+                "suspended": "否", "window_status": "COMPLETE", "window_suspended_sessions": "无",
+                "momentum_20d": 0.1, "min_momentum_threshold": 0.0, "baseline_selection": "入选",
+                "baseline_reason": "通过筛选", "h1_reason": "H1 窗口通过", "rank_change": "#2 → #1（名次变化 +1）",
+            }],
+        },
     }
     calendar_info = {
         "path": "synthetic-calendar.csv", "sha256": "b" * 64,
@@ -193,6 +203,8 @@ def test_synthetic_agent_and_brief_renderer_are_explicitly_stubbed(tmp_path: Pat
     assert "研究候选简报" in report
     assert "Stub" in report or "stub" in report
     assert "不修改当前策略" in report
+    assert "## 固定池逐股检查" in report
+    assert "SH600000" in report and "#2 → #1" in report
     report_path = tmp_path / "synthetic-daily-brief.md"
     report_path.write_text(report, encoding="utf-8")
     assert _sha(report_path) == hashlib.sha256(report.encode("utf-8")).hexdigest()
@@ -219,3 +231,64 @@ def test_missing_fresh_rank_writes_needs_data_without_model_request(tmp_path: Pa
     assert manifest["orders_generated"] is False
     assert "没有 CAPTURED 的 FORWARD_PAPER 排名" in report
     assert "NEEDS_DATA" in report
+
+
+def test_fixed_pool_table_reuses_momentum_status_and_threshold_logic() -> None:
+    """固定池表应复用正式排名筛选，保留负动量落选原因和前次名次。"""
+    dates = pd.bdate_range("2026-11-10", periods=21).strftime("%Y-%m-%d")
+    records = []
+    for symbol, start, end in (("SH600000", 100.0, 120.0), ("SZ000001", 100.0, 80.0)):
+        prices = pd.Series([start + (end - start) * index / 20 for index in range(21)])
+        for day, price in zip(dates, prices):
+            records.append({
+                "trade_date": day, "symbol": symbol, "close": price,
+                "adjusted_close": price, "is_listed": True,
+                "is_suspended": False, "is_st": False,
+            })
+    bars = pd.DataFrame(records)
+    universe = pd.DataFrame([
+        {"trade_date": dates[-1], "symbol": symbol, "pool_status": "STOCK_MEMBER",
+         "is_listed": True, "is_suspended": False, "is_st": False}
+        for symbol in ("SH600000", "SZ000001")
+    ])
+    window = pd.DataFrame([
+        {"symbol": symbol, "window_status": "COMPLETE", "suspended_sessions": ""}
+        for symbol in ("SH600000", "SZ000001")
+    ])
+    sealed_ranking = pd.DataFrame([{
+        "signal_date": dates[-1], "symbol": "SH600000", "momentum": 0.2,
+        "rank": 1, "selected_target": True,
+    }])
+    config = {
+        "strategy": {"lookback_sessions": 20, "min_momentum": 0.0, "max_positions": 5},
+        "market": {"require_point_in_time_status": True, "exclude_st": True},
+    }
+
+    rows = _fixed_pool_daily_rows(
+        bars=bars, universe=universe, window_audit=window, sealed_ranking=sealed_ranking, config=config,
+        signal_date=dates[-1], previous_rank_by_symbol={"SH600000": 2},
+    )
+    by_symbol = {row["symbol"]: row for row in rows}
+    assert len(rows) == 2
+    assert by_symbol["SH600000"]["baseline_rank"] == 1
+    assert by_symbol["SH600000"]["rank_change"] == "#2 → #1（名次变化 +1）"
+    assert by_symbol["SH600000"]["baseline_selection"] == "入选"
+    assert by_symbol["SZ000001"]["baseline_rank"] is None
+    assert by_symbol["SZ000001"]["baseline_selection"] == "落选"
+    assert "低于阈值" in by_symbol["SZ000001"]["baseline_reason"]
+    assert by_symbol["SZ000001"]["h1_reason"] == "H1 窗口通过"
+
+    conflicting_universe = universe.copy()
+    conflicting_universe.loc[conflicting_universe["symbol"].eq("SZ000001"), "is_st"] = True
+    with pytest.raises(ValueError, match="点时成员与行情状态不一致"):
+        _fixed_pool_daily_rows(
+            bars=bars, universe=conflicting_universe, window_audit=window, sealed_ranking=sealed_ranking, config=config,
+            signal_date=dates[-1], previous_rank_by_symbol=None,
+        )
+    altered_ranking = sealed_ranking.copy()
+    altered_ranking.loc[0, "momentum"] = 0.21
+    with pytest.raises(ValueError, match="与封存排名不一致"):
+        _fixed_pool_daily_rows(
+            bars=bars, universe=universe, window_audit=window, sealed_ranking=altered_ranking, config=config,
+            signal_date=dates[-1], previous_rank_by_symbol=None,
+        )

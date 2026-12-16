@@ -40,10 +40,12 @@ uv run cehuan daily-research-brief \
 
 输出写入 Git 忽略的 `outputs/daily-research-briefs/<唯一运行目录>/`，包括：
 
-- `daily-brief.md`：中文简报，分开列出程序事实、模型建议、未核实项和人工风险检查；
+- `daily-brief.md`：中文简报，分开列出程序事实、模型建议、未核实项和人工风险检查；有效排名时附固定池逐股表，包含点时成员、上市/ST/停牌、21 日窗口状态、20 日动量、最低阈值、入选/落选原因，以及与最近一份同池且相同配置的有效日报名次变化；
 - `daily-research-summary.json`、`agent-input.json`：脱敏摘要与模型输入；
-- `program-facts.json`、`research-hypothesis.json`、`proposal-review.json`：可审计事实、结构化假设及程序状态；
+- `program-facts.json`、`fixed-pool-daily-table.csv`、`research-hypothesis.json`、`proposal-review.json`：可审计事实、逐股表、结构化假设及程序状态；
 - `model-audit.json`、`brief-manifest.json`：模型模式、调用/usage、输入与产物散列、执行边界。
+
+逐股表从本次排名清单绑定的行情、点时研究池和窗口审计重建，调用现有 `add_momentum()`、`rank_precomputed_day()` 与买入状态检查；动量低于配置的 `min_momentum` 会显示为落选原因。名次对照只采用上一份程序输入可重建、证券池和配置散列均相同的有效日报；没有合格参照时写明无可比日报，不把缺少排名当作第 0 名。该表是候选筛选解释，不是交易计划或收益结果。
 
 结果只用于研究候选。程序不计算收益、NAV 或回撤，不应用模型参数，不改有效策略，不产生股数、订单或券商连接。正式基线继续是 `NOT_READY`。
 
