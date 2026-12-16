@@ -1,11 +1,12 @@
 """策环测试模块：验证 BaoStock 适配器的请求、协议响应、重试、快照续跑和规范化映射。 测试均应使用受控夹具，不访问真实券商；涉及网络的分支由测试替身隔离。"""
 
 import json
-import pandas as pd
-import pytest
 import subprocess
 import sys
 from types import SimpleNamespace
+
+import pandas as pd
+import pytest
 
 from cehuan.data.baostock_adapter import (
     BaoStockError,

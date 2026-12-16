@@ -7,9 +7,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import csv
 import fcntl
+import hashlib
 import heapq
 import json
 import os
