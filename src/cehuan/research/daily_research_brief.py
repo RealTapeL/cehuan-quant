@@ -388,9 +388,9 @@ def _fixed_pool_daily_rows(
         elif not can_buy:
             selection_reason = status_reason or "当日买入资格未通过"
         elif momentum is None or not pd.notna(momentum):
-            selection_reason = "20 日动量不可用（窗口或价格口径无效）"
+            selection_reason = f"{lookback} 日动量不可用（窗口或价格口径无效）"
         elif momentum < threshold:
-            selection_reason = f"20 日动量 {momentum:.4%} 低于阈值 {threshold:.4%}"
+            selection_reason = f"{lookback} 日动量 {momentum:.4%} 低于阈值 {threshold:.4%}"
         elif rank is not None and rank <= max_positions:
             selection_reason = f"通过状态与动量筛选，名次 {rank} 在前 {max_positions} 名内"
         elif rank is not None:
@@ -425,6 +425,7 @@ def _fixed_pool_daily_rows(
             "window_status": window_status,
             "window_suspended_sessions": str(window.get("suspended_sessions", "") or "无"),
             "momentum_20d": momentum if momentum is not None and pd.notna(momentum) else None,
+            "momentum_lookback_sessions": lookback,
             "min_momentum_threshold": threshold,
             "baseline_rank": rank,
             "baseline_selection": "入选" if rank is not None and rank <= max_positions else "落选",
@@ -432,6 +433,119 @@ def _fixed_pool_daily_rows(
             "h1_reason": h1_reason,
             "previous_rank": prior_rank,
             "rank_change": rank_change,
+        })
+    return rows
+
+
+def _daily_rows_from_sealed_candidate_audit(
+    *, candidate_audit: pd.DataFrame, sealed_ranking: pd.DataFrame, bars: pd.DataFrame,
+    universe: pd.DataFrame, window_audit: pd.DataFrame, config: Mapping[str, Any],
+    signal_date: str, previous_rank_by_symbol: Mapping[str, int] | None,
+) -> list[dict[str, Any]]:
+    """校验并消费排名器封存的逐股资格说明；不重算动量或名次。"""
+    required = {
+        "signal_date", "symbol", "pool_status", "momentum_lookback_sessions", "momentum",
+        "min_momentum_threshold", "buy_eligible", "eligibility_reason", "rank",
+        "selected_target", "selection_reason",
+    }
+    if not required.issubset(candidate_audit.columns):
+        raise ValueError("封存逐股审计缺少必需字段")
+    if candidate_audit["symbol"].astype(str).duplicated().any():
+        raise ValueError("封存逐股审计证券重复")
+    expected_symbols = set(universe.loc[
+        universe["trade_date"].astype(str).eq(signal_date), "symbol",
+    ].astype(str))
+    audit_symbols = set(candidate_audit["symbol"].astype(str))
+    if not expected_symbols or audit_symbols != expected_symbols:
+        raise ValueError("封存逐股审计与信号日点时股票池证券集合不一致")
+    if set(window_audit["symbol"].astype(str)) != expected_symbols:
+        raise ValueError("封存逐股审计与窗口审计证券集合不一致")
+
+    lookback = int(config["strategy"]["lookback_sessions"])
+    threshold = float(config["strategy"].get("min_momentum", 0.0))
+    max_positions = int(config["strategy"]["max_positions"])
+    audit = candidate_audit.copy()
+    audit["symbol"] = audit["symbol"].astype(str)
+    audit["momentum"] = pd.to_numeric(audit["momentum"], errors="coerce")
+    audit["rank"] = pd.to_numeric(audit["rank"], errors="coerce")
+    audit["momentum_lookback_sessions"] = pd.to_numeric(audit["momentum_lookback_sessions"], errors="coerce")
+    audit["min_momentum_threshold"] = pd.to_numeric(audit["min_momentum_threshold"], errors="coerce")
+    if audit["momentum_lookback_sessions"].isna().any() or not audit["momentum_lookback_sessions"].eq(lookback).all():
+        raise ValueError("封存逐股审计动量周期与配置不一致")
+    if audit["min_momentum_threshold"].isna().any() or not audit["min_momentum_threshold"].eq(threshold).all():
+        raise ValueError("封存逐股审计阈值与配置不一致")
+    if not audit["signal_date"].astype(str).eq(signal_date).all():
+        raise ValueError("封存逐股审计信号日期不一致")
+
+    ranking = sealed_ranking.copy()
+    ranking["symbol"] = ranking["symbol"].astype(str)
+    ranking["rank"] = pd.to_numeric(ranking["rank"], errors="coerce")
+    ranking["momentum"] = pd.to_numeric(ranking["momentum"], errors="coerce")
+    ranked_audit = audit.loc[audit["rank"].notna()].copy()
+    if set(ranked_audit["symbol"]) != set(ranking["symbol"]):
+        raise ValueError("封存逐股审计候选集合与 ranking.csv 不一致")
+    ranking_by_symbol = ranking.set_index("symbol")
+    for row in ranked_audit.itertuples(index=False):
+        actual = ranking_by_symbol.loc[str(row.symbol)]
+        if int(row.rank) != int(actual["rank"]) or abs(float(row.momentum) - float(actual["momentum"])) > 1e-12:
+            raise ValueError(f"封存逐股审计动量/名次与 ranking.csv 不一致：{row.symbol}")
+        if bool(row.selected_target) != (int(row.rank) <= max_positions):
+            raise ValueError(f"封存逐股审计目标标记与持仓上限不一致：{row.symbol}")
+
+    signal_universe = universe.loc[universe["trade_date"].astype(str).eq(signal_date)].copy()
+    signal_bars = bars.loc[bars["trade_date"].astype(str).eq(signal_date)].copy()
+    if signal_bars["symbol"].astype(str).duplicated().any() or set(signal_bars["symbol"].astype(str)) != expected_symbols:
+        raise ValueError("封存逐股审计的信号日行情缺失或重复")
+    member_by_symbol = signal_universe.set_index(signal_universe["symbol"].astype(str)).to_dict(orient="index")
+    bar_by_symbol = signal_bars.set_index(signal_bars["symbol"].astype(str)).to_dict(orient="index")
+    window_by_symbol = window_audit.set_index(window_audit["symbol"].astype(str)).to_dict(orient="index")
+    audit_by_symbol = audit.set_index("symbol").to_dict(orient="index")
+    previous_rank_by_symbol = previous_rank_by_symbol or {}
+    rows: list[dict[str, Any]] = []
+    for symbol in sorted(expected_symbols):
+        item, member, bar, window = audit_by_symbol[symbol], member_by_symbol[symbol], bar_by_symbol[symbol], window_by_symbol[symbol]
+        for field in ("is_listed", "is_suspended", "is_st"):
+            left = parse_optional_bool(pd.Series([member.get(field, pd.NA)])).iloc[0]
+            right = parse_optional_bool(pd.Series([bar.get(field, pd.NA)])).iloc[0]
+            if pd.isna(left) != pd.isna(right) or (not pd.isna(left) and not pd.isna(right) and bool(left) != bool(right)):
+                raise ValueError(f"封存逐股审计状态与点时行情不一致：{symbol} {field}")
+        rank = None if pd.isna(item["rank"]) else int(item["rank"])
+        prior_rank = previous_rank_by_symbol.get(symbol)
+        previous_label = f"#{prior_rank}" if prior_rank is not None else "未入候选"
+        current_label = f"#{rank}" if rank is not None else "未入候选"
+        rank_change = f"{previous_label} → {current_label}"
+        if prior_rank is not None and rank is not None:
+            rank_change += f"（名次变化 {prior_rank - rank:+d}）"
+        status_labels = {
+            field: "UNKNOWN" if pd.isna(parse_optional_bool(pd.Series([member.get(field, pd.NA)])).iloc[0])
+            else ("是" if bool(parse_optional_bool(pd.Series([member.get(field, pd.NA)])).iloc[0]) else "否")
+            for field in ("is_listed", "is_st", "is_suspended")
+        }
+        window_status = str(window.get("window_status", "UNKNOWN"))
+        if window_status == "COMPLETE":
+            h1_reason = "H1 窗口通过"
+        elif window_status == "COMPLETE_WITH_SUSPENSION":
+            h1_reason = "H1 排除：21 开市日窗口含停牌记录"
+        else:
+            h1_reason = f"H1 不准入：窗口状态 {window_status}"
+        momentum = None if pd.isna(item["momentum"]) else float(item["momentum"])
+        rows.append({
+            "symbol": symbol,
+            "pool_status": str(member.get("pool_status", "UNKNOWN")),
+            "listed": status_labels["is_listed"],
+            "st": status_labels["is_st"],
+            "suspended": status_labels["is_suspended"],
+            "window_status": window_status,
+            "window_suspended_sessions": str(window.get("suspended_sessions", "") or "无"),
+            "momentum_20d": momentum,
+            "momentum_lookback_sessions": lookback,
+            "min_momentum_threshold": threshold,
+            "baseline_rank": rank,
+            "baseline_selection": "入选" if bool(item["selected_target"]) else "落选",
+            "baseline_reason": str(item["selection_reason"]),
+            "h1_reason": h1_reason,
+            "previous_rank": prior_rank,
+            "rank_change": rank_change if previous_rank_by_symbol else "无可比的上一份有效同池日报",
         })
     return rows
 
@@ -608,13 +722,15 @@ def _report_markdown(
                 "",
                 "## 固定池逐股检查",
                 "",
-                f"名次变化对照：{previous_label}。动量按现有 20 日收盘信号价格函数重算；候选准入复用现有买入状态检查和最低动量阈值。名次只表示候选排序，不表示收益或可成交性。",
+                f"名次变化对照：{previous_label}。新排名读取排名器封存的动量周期与资格解释；旧排名通过原输入重算核对。名次只表示候选排序，不表示收益或可成交性。",
                 "",
-                "| 证券 | 点时成员 | 上市 | ST | 当日停牌 | 21 日窗口 | 20 日动量 | 阈值 | 基线结果/原因 | H1 窗口 | 上次名次 → 本次名次 |",
+                "| 证券 | 点时成员 | 上市 | ST | 当日停牌 | 21 日窗口 | 动量周期 | 动量 | 阈值 | 基线结果/原因 | H1 窗口 | 上次名次 → 本次名次 |",
                 "|---|---|---|---|---|---|---:|---:|---|---|---|",
             ])
             for row in table_rows:
-                momentum_text = "UNKNOWN" if row.get("momentum_20d") is None else f"{float(row['momentum_20d']):.3%}"
+                lookback = int(row["momentum_lookback_sessions"])
+                momentum = row.get("momentum_20d")
+                momentum_text = "UNKNOWN" if momentum is None else f"{float(momentum):.3%}"
                 threshold_text = f"{float(row['min_momentum_threshold']):.3%}"
                 baseline_text = f"{row['baseline_selection']}：{row['baseline_reason']}"
                 window_text = str(row["window_status"])
@@ -622,7 +738,8 @@ def _report_markdown(
                     window_text += f"（停牌日 {row['window_suspended_sessions']}）"
                 cells = [
                     row["symbol"], row["pool_status"], row["listed"], row["st"], row["suspended"],
-                    window_text, momentum_text, threshold_text, baseline_text, row["h1_reason"], row["rank_change"],
+                    window_text, f"{lookback} 日", momentum_text, threshold_text, baseline_text,
+                    row["h1_reason"], row["rank_change"],
                 ]
                 lines.append("| " + " | ".join(str(value).replace("|", "\\|") for value in cells) + " |")
     lines.extend(["", "## 模型研究假设（仅建议，不是策略结论）", ""])
@@ -782,19 +899,50 @@ def run_daily_research_brief(
                 symbols=list(facts["scope"]["symbols"]),
                 config_sha256=facts["sources"]["files"]["config"],
             )
-            daily_rows = _fixed_pool_daily_rows(
-                bars=table_bars,
-                universe=table_universe,
-                window_audit=table_window,
-                sealed_ranking=pd.read_csv(Path(selected["path"]) / "ranking.csv", low_memory=False),
-                config=load_config(config_file),
-                signal_date=target_date,
-                previous_rank_by_symbol=(previous_brief or {}).get("rank_by_symbol"),
-            )
+            sealed_ranking = pd.read_csv(Path(selected["path"]) / "ranking.csv", low_memory=False)
+            effective_config = load_config(config_file)
+            candidate_audit_name = ranking_manifest.get("candidate_audit_file")
+            if candidate_audit_name:
+                candidate_audit_path = Path(selected["path"]) / str(candidate_audit_name)
+                expected_candidate_audit_sha = ranking_manifest.get("candidate_audit_file_sha256")
+                if not candidate_audit_path.is_file() or not expected_candidate_audit_sha:
+                    raise ValueError("排名清单声明了逐股审计文件，但文件或 SHA-256 缺失")
+                actual_candidate_audit_sha = sha256_file(candidate_audit_path)
+                if actual_candidate_audit_sha != expected_candidate_audit_sha:
+                    raise ValueError("逐股审计文件 SHA-256 与排名清单不一致")
+                candidate_audit = pd.read_csv(candidate_audit_path, low_memory=False)
+                daily_rows = _daily_rows_from_sealed_candidate_audit(
+                    candidate_audit=candidate_audit,
+                    sealed_ranking=sealed_ranking,
+                    bars=table_bars,
+                    universe=table_universe,
+                    window_audit=table_window,
+                    config=effective_config,
+                    signal_date=target_date,
+                    previous_rank_by_symbol=(previous_brief or {}).get("rank_by_symbol"),
+                )
+                audit_path_for_report = str(candidate_audit_path)
+                audit_sha_for_report = actual_candidate_audit_sha
+                ranking_logic = "排名器封存逐股审计；日报校验其哈希、配置周期/阈值、状态与 ranking.csv"
+            else:
+                daily_rows = _fixed_pool_daily_rows(
+                    bars=table_bars,
+                    universe=table_universe,
+                    window_audit=table_window,
+                    sealed_ranking=sealed_ranking,
+                    config=effective_config,
+                    signal_date=target_date,
+                    previous_rank_by_symbol=(previous_brief or {}).get("rank_by_symbol"),
+                )
+                audit_path_for_report = None
+                audit_sha_for_report = None
+                ranking_logic = "旧排名兼容路径：从封存行情、点时成员、窗口审计与配置重算并核对 ranking.csv"
             facts["fixed_pool_daily_table"] = {
                 "previous_valid_brief": previous_brief,
                 "rows": daily_rows,
-                "ranking_logic": "现有 add_momentum + rank_precomputed_day + status_is_buy_eligible；不含规则回退的执行判断",
+                "ranking_logic": ranking_logic,
+                "ranking_candidate_audit_path": audit_path_for_report,
+                "ranking_candidate_audit_sha256": audit_sha_for_report,
             }
             summary_path = root / run_id / "daily-research-summary.json"
             agent_input = _make_agent_input(facts, run_id=run_id, config_path=config_file, summary_path=summary_path)

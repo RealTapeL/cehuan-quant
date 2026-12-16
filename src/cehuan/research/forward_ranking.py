@@ -21,7 +21,7 @@ from cehuan.data.calendar import (
     normalize_trading_calendar,
     validate_bars_against_calendar,
 )
-from cehuan.signals.strategy import add_momentum, rank_precomputed_day
+from cehuan.signals.strategy import add_momentum, build_candidate_audit, rank_precomputed_day
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -266,6 +266,18 @@ def create_paper_ranking_artifact(
             ranking.to_csv(ranking_path, index=False)
             report["ranking_file_sha256"] = _sha256(ranking_path)
             report["ranking_file"] = "ranking.csv"
+            candidate_audit = build_candidate_audit(
+                day,
+                config["strategy"],
+                config["market"],
+                lookback_sessions=int(config["strategy"]["lookback_sessions"]),
+                max_positions=int(config["strategy"]["max_positions"]),
+                require_order_rules=False,
+            )
+            candidate_audit_path = staging / "candidate-audit.csv"
+            candidate_audit.to_csv(candidate_audit_path, index=False)
+            report["candidate_audit_file"] = "candidate-audit.csv"
+            report["candidate_audit_file_sha256"] = _sha256(candidate_audit_path)
             if classification == "FORWARD_PAPER":
                 assert audit is not None
                 h1_ranking, ranking_difference, h1_summary = _build_h1_ranking_comparison(
@@ -294,6 +306,7 @@ def create_paper_ranking_artifact(
             report.pop("ranking_file", None)
             report["ranking_file_sha256"] = None
             (staging / "ranking.csv").unlink(missing_ok=True)
+            (staging / "candidate-audit.csv").unlink(missing_ok=True)
             (staging / "h1-ranking.csv").unlink(missing_ok=True)
             (staging / "ranking-difference.csv").unlink(missing_ok=True)
         if config_file.is_file() and report["config_sha256"] != _sha256(config_file):
@@ -302,6 +315,7 @@ def create_paper_ranking_artifact(
             report.pop("ranking_file", None)
             report["ranking_file_sha256"] = None
             (staging / "ranking.csv").unlink(missing_ok=True)
+            (staging / "candidate-audit.csv").unlink(missing_ok=True)
             (staging / "h1-ranking.csv").unlink(missing_ok=True)
             (staging / "ranking-difference.csv").unlink(missing_ok=True)
         if capture_file is not None:
@@ -312,6 +326,7 @@ def create_paper_ranking_artifact(
                 report.pop("ranking_file", None)
                 report["ranking_file_sha256"] = None
                 (staging / "ranking.csv").unlink(missing_ok=True)
+                (staging / "candidate-audit.csv").unlink(missing_ok=True)
                 (staging / "h1-ranking.csv").unlink(missing_ok=True)
                 (staging / "ranking-difference.csv").unlink(missing_ok=True)
         for label, input_file, key in (
@@ -326,8 +341,12 @@ def create_paper_ranking_artifact(
                     report.pop("ranking_file", None)
                     report["ranking_file_sha256"] = None
                     (staging / "ranking.csv").unlink(missing_ok=True)
+                    (staging / "candidate-audit.csv").unlink(missing_ok=True)
                     (staging / "h1-ranking.csv").unlink(missing_ok=True)
                     (staging / "ranking-difference.csv").unlink(missing_ok=True)
+        if not (staging / "candidate-audit.csv").is_file():
+            report.pop("candidate_audit_file", None)
+            report.pop("candidate_audit_file_sha256", None)
         report["finished_at_utc"] = _iso_utc(datetime.now(timezone.utc))
         manifest_path = staging / "paper-ranking-manifest.json"
         manifest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -363,6 +382,7 @@ def create_paper_ranking_artifact(
         report.pop("ranking_file", None)
         report["ranking_file_sha256"] = None
         (staging / "ranking.csv").unlink(missing_ok=True)
+        (staging / "candidate-audit.csv").unlink(missing_ok=True)
         (staging / "h1-ranking.csv").unlink(missing_ok=True)
         (staging / "ranking-difference.csv").unlink(missing_ok=True)
         report["finished_at_utc"] = _iso_utc(datetime.now(timezone.utc))

@@ -263,3 +263,71 @@ def rank_precomputed_day(
     day = day.sort_values(["momentum", "symbol"], ascending=[False, True]).reset_index(drop=True)
     day["rank"] = range(1, len(day) + 1)
     return day
+
+
+def build_candidate_audit(
+    day: pd.DataFrame,
+    strategy: dict[str, object],
+    market: dict[str, object],
+    *,
+    lookback_sessions: int,
+    max_positions: int,
+    require_order_rules: bool = True,
+) -> pd.DataFrame:
+    """为信号日全部证券生成可封存的资格、动量和目标解释。
+
+    ``day`` 必须是单一信号日且已附带动量值。名次仅对通过买入资格和
+    最低动量阈值的证券连续编号；目标选择再受 ``max_positions`` 限制。
+    本表用于解释排名，不代表订单、成交或可执行性。
+    """
+    required = {"trade_date", "symbol", "momentum"}
+    if not required.issubset(day.columns):
+        raise ValueError("候选审计需要 trade_date、symbol 和 momentum 字段")
+    if day.empty or day["trade_date"].astype(str).nunique() != 1:
+        raise ValueError("候选审计必须包含一个非空信号日")
+    if day["symbol"].astype(str).duplicated().any():
+        raise ValueError("候选审计信号日存在重复证券")
+    if lookback_sessions < 1 or max_positions < 1:
+        raise ValueError("候选审计的动量周期和目标上限必须为正整数")
+
+    threshold = float(strategy.get("min_momentum", 0.0))
+    ranks = rank_precomputed_day(day, strategy, market, require_order_rules)
+    rank_by_symbol = {str(row.symbol): int(row.rank) for row in ranks.itertuples(index=False)}
+    selected_by_symbol = {
+        str(row.symbol): bool(int(row.rank) <= max_positions)
+        for row in ranks.itertuples(index=False)
+    }
+    records: list[dict[str, object]] = []
+    for row in day.itertuples(index=False):
+        symbol = str(row.symbol)
+        row_series = pd.Series(row._asdict())
+        buy_eligible, status_reason = status_is_buy_eligible(row_series, market, require_order_rules)
+        momentum_value = float(row.momentum) if pd.notna(row.momentum) else None
+        rank = rank_by_symbol.get(symbol)
+        selected = selected_by_symbol.get(symbol, False)
+        if not buy_eligible:
+            reason = status_reason or "当日买入资格未通过"
+        elif momentum_value is None:
+            reason = f"{lookback_sessions} 日动量不可用"
+        elif momentum_value < threshold:
+            reason = f"{lookback_sessions} 日动量 {momentum_value:.4%} 低于阈值 {threshold:.4%}"
+        elif rank is not None and not selected:
+            reason = f"通过状态与动量筛选，但名次 {rank} 超过持仓上限 {max_positions}"
+        elif rank is not None:
+            reason = f"通过状态与动量筛选，名次 {rank} 在前 {max_positions} 名内"
+        else:
+            reason = "未进入排名；程序原因待核"
+        records.append({
+            "signal_date": str(row.trade_date),
+            "symbol": symbol,
+            "pool_status": "STOCK_MEMBER",
+            "momentum_lookback_sessions": int(lookback_sessions),
+            "momentum": momentum_value,
+            "min_momentum_threshold": threshold,
+            "buy_eligible": bool(buy_eligible),
+            "eligibility_reason": status_reason,
+            "rank": rank,
+            "selected_target": bool(selected),
+            "selection_reason": reason,
+        })
+    return pd.DataFrame(records)

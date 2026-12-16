@@ -64,9 +64,16 @@ def test_synthetic_paper_ranking_is_generated_and_bound_to_current_inputs(tmp_pa
     )
     manifest = result["manifest"]
     ranking_file = Path(result["output_dir"]) / "ranking.csv"
+    candidate_audit_file = Path(result["output_dir"]) / "candidate-audit.csv"
     assert manifest["status"] == "CAPTURED"
     assert manifest["classification"] == "SYNTHETIC"
     assert manifest["ranking_file_sha256"] == _sha(ranking_file)
+    assert manifest["candidate_audit_file"] == "candidate-audit.csv"
+    assert manifest["candidate_audit_file_sha256"] == _sha(candidate_audit_file)
+    audit = pd.read_csv(candidate_audit_file)
+    assert set(audit["momentum_lookback_sessions"]) == {20}
+    assert set(audit["min_momentum_threshold"]) == {0.0}
+    assert {"buy_eligible", "rank", "selected_target", "selection_reason"}.issubset(audit.columns)
     assert manifest["input_data_sha256"] == _sha(bars)
     assert manifest["config_sha256"] == _sha(config)
     assert manifest["orders_generated"] is False

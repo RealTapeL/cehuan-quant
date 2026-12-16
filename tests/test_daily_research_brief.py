@@ -15,6 +15,7 @@ from cehuan.config import load_config
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.research.controlled_experiments import build_experiment_capabilities
 from cehuan.research.daily_research_brief import (
+    _daily_rows_from_sealed_candidate_audit,
     _fixed_pool_daily_rows,
     _report_markdown,
     _rejected_hypothesis_audit,
@@ -26,6 +27,7 @@ from cehuan.research.research_agent import (
     ModelReply, ResearchHypothesisRejected, ResearchModelRequestError,
     StubResearchModel, generate_validated_hypothesis,
 )
+from cehuan.signals.strategy import add_momentum, build_candidate_audit, rank_precomputed_day
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -183,7 +185,8 @@ def test_synthetic_agent_and_brief_renderer_are_explicitly_stubbed(tmp_path: Pat
             "rows": [{
                 "symbol": "SH600000", "pool_status": "STOCK_MEMBER", "listed": "是", "st": "否",
                 "suspended": "否", "window_status": "COMPLETE", "window_suspended_sessions": "无",
-                "momentum_20d": 0.1, "min_momentum_threshold": 0.0, "baseline_selection": "入选",
+                "momentum_20d": 0.1, "momentum_lookback_sessions": 20,
+                "min_momentum_threshold": 0.0, "baseline_selection": "入选",
                 "baseline_reason": "通过筛选", "h1_reason": "H1 窗口通过", "rank_change": "#2 → #1（名次变化 +1）",
             }],
         },
@@ -291,4 +294,66 @@ def test_fixed_pool_table_reuses_momentum_status_and_threshold_logic() -> None:
         _fixed_pool_daily_rows(
             bars=bars, universe=universe, window_audit=window, sealed_ranking=altered_ranking, config=config,
             signal_date=dates[-1], previous_rank_by_symbol=None,
+        )
+
+
+def test_sealed_candidate_audit_uses_non_twenty_day_config_and_matches_ranking() -> None:
+    """新排名解释采用封存的 10 日周期和阈值，配置不符或排名篡改时拒绝。"""
+    dates = pd.bdate_range("2026-11-10", periods=11).strftime("%Y-%m-%d")
+    records = []
+    for symbol, finish in (("SH600000", 120.0), ("SZ000001", 80.0)):
+        for index, day in enumerate(dates):
+            price = 100 + (finish - 100) * index / 10
+            records.append({
+                "trade_date": day, "symbol": symbol, "close": price, "adjusted_close": price,
+                "is_listed": True, "is_suspended": False, "is_st": False,
+            })
+    bars = pd.DataFrame(records)
+    signal_date = dates[-1]
+    config = {
+        "strategy": {"lookback_sessions": 10, "min_momentum": 0.1, "max_positions": 1},
+        "market": {"require_point_in_time_status": True, "exclude_st": True},
+    }
+    featured = add_momentum(bars, 10, normalized=True)
+    day = featured.loc[featured["trade_date"].eq(signal_date)].copy()
+    ranking = rank_precomputed_day(day, config["strategy"], config["market"], require_order_rules=False)
+    ranking["signal_date"] = signal_date
+    ranking["selected_target"] = ranking["rank"].le(1)
+    ranking = ranking[["signal_date", "symbol", "momentum", "rank", "selected_target"]]
+    audit = build_candidate_audit(
+        day, config["strategy"], config["market"], lookback_sessions=10, max_positions=1,
+        require_order_rules=False,
+    )
+    universe = pd.DataFrame([
+        {"trade_date": signal_date, "symbol": symbol, "pool_status": "STOCK_MEMBER",
+         "is_listed": True, "is_suspended": False, "is_st": False}
+        for symbol in ("SH600000", "SZ000001")
+    ])
+    window = pd.DataFrame([
+        {"symbol": symbol, "window_status": "COMPLETE", "suspended_sessions": ""}
+        for symbol in ("SH600000", "SZ000001")
+    ])
+    rows = _daily_rows_from_sealed_candidate_audit(
+        candidate_audit=audit, sealed_ranking=ranking, bars=bars, universe=universe,
+        window_audit=window, config=config, signal_date=signal_date, previous_rank_by_symbol=None,
+    )
+    by_symbol = {row["symbol"]: row for row in rows}
+    assert by_symbol["SH600000"]["momentum_lookback_sessions"] == 10
+    assert by_symbol["SH600000"]["baseline_selection"] == "入选"
+    assert by_symbol["SZ000001"]["baseline_selection"] == "落选"
+    assert "10 日动量" in by_symbol["SZ000001"]["baseline_reason"]
+
+    wrong_period = config | {"strategy": config["strategy"] | {"lookback_sessions": 20}}
+    with pytest.raises(ValueError, match="动量周期与配置不一致"):
+        _daily_rows_from_sealed_candidate_audit(
+            candidate_audit=audit, sealed_ranking=ranking, bars=bars, universe=universe,
+            window_audit=window, config=wrong_period, signal_date=signal_date, previous_rank_by_symbol=None,
+        )
+
+    changed_ranking = ranking.copy()
+    changed_ranking.loc[0, "rank"] = 2
+    with pytest.raises(ValueError, match="与 ranking.csv 不一致"):
+        _daily_rows_from_sealed_candidate_audit(
+            candidate_audit=audit, sealed_ranking=changed_ranking, bars=bars, universe=universe,
+            window_audit=window, config=config, signal_date=signal_date, previous_rank_by_symbol=None,
         )
