@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, is_dataclass
 import hashlib
 import json
 import os
@@ -15,15 +14,14 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
+from cehuan.backtest.artifacts import write_backtest_artifacts
+from cehuan.backtest.cli_inputs import prepare_backtest_inputs
 from cehuan.backtest.engine import run_backtest
-from cehuan.backtest.checkpoint import read_backtest_checkpoint
-from cehuan.accounting.snapshot_io import read_ledger_snapshot
 from cehuan.config import load_config
 from cehuan.data.akshare_adapter import make_akshare_provider
 from cehuan.data.baostock_adapter import BaoStockSession, create_baostock_snapshot
 from cehuan.data.canonical import read_bars, write_bars
-from cehuan.data.accounting_event_csv import read_accounting_event_csv
-from cehuan.data.corporate_actions import DEFAULT_CORPORATE_ACTIONS, read_corporate_actions
+from cehuan.data.corporate_actions import DEFAULT_CORPORATE_ACTIONS
 from cehuan.data.quality import check_data_quality
 from cehuan.data.security_identity import read_security_identity_events, sha256_file
 from cehuan.data.pool import fetch_pool_daily
@@ -32,7 +30,6 @@ from cehuan.data.universe_snapshot import (
     audit_baostock_universe_prices,
     create_baostock_universe_snapshot,
     export_baostock_universe_symbol_union,
-    filter_bars_to_point_in_time_universe,
     record_baostock_universe_failure,
 )
 from cehuan.data.universe_import import import_historical_universe_csv
@@ -760,430 +757,34 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "backtest":
             config = load_config(args.config)
-            if args.formal and args.diagnostic:
-                raise ValueError("--formal 与 --diagnostic 不能同时使用")
-            if args.formal and args.universe:
-                raise ValueError(
-                    "正式模式不接受 --universe；请先运行 universe-audit，并将其过滤后的 point_in_time_bars.csv "
-                    "与对应 --prevalidated-quality 一起传入"
-                )
-            if (args.universe or args.prevalidated_quality) and not (args.formal or args.diagnostic):
-                raise ValueError("点时股票池/预验证行情必须显式选择 --formal 或 --diagnostic")
-            if args.accounting_mode != "legacy" and not args.diagnostic:
-                raise ValueError("ledger 账务模式仅供非正式研究，请显式附加 --diagnostic")
-            if args.accounting_events and (args.formal or not args.diagnostic or args.accounting_mode != "ledger_v2"):
-                raise ValueError("--accounting-events 仅支持 --diagnostic --accounting-mode ledger_v2，不能用于正式基线")
-            if args.accounting_opening_snapshot and (
-                args.formal or not args.diagnostic or args.accounting_mode != "ledger_v2"
-            ):
-                raise ValueError(
-                    "--accounting-opening-snapshot 仅支持 --diagnostic --accounting-mode ledger_v2，不能用于正式基线"
-                )
-            if args.backtest_checkpoint and (
-                args.formal or not args.diagnostic or args.accounting_mode != "ledger_v2"
-            ):
-                raise ValueError("--backtest-checkpoint 仅支持 --diagnostic --accounting-mode ledger_v2")
-            if args.backtest_checkpoint and args.accounting_opening_snapshot:
-                raise ValueError("完整策略 checkpoint 已包含账本快照，不能同时传 --accounting-opening-snapshot")
-            if args.trading_calendar and (args.formal or not args.diagnostic or args.accounting_mode != "ledger_v2"):
-                raise ValueError("--trading-calendar checkpoint 模式仅支持 --diagnostic --accounting-mode ledger_v2")
-            if args.backtest_checkpoint and not args.trading_calendar:
-                raise ValueError("--backtest-checkpoint 必须同时提供 --trading-calendar")
-            if not args.formal and (bool(args.market_rules) != bool(args.fees)):
-                raise ValueError("研究诊断的 --market-rules 与 --fees 必须成对提供")
-            if not args.formal and (args.market_rules or args.fees) and not args.diagnostic:
-                raise ValueError("有效日期规则/费率只允许用于显式 --diagnostic 研究")
-            if not args.formal and (args.market_rules or args.fees) and args.accounting_mode != "ledger_v2":
-                raise ValueError("研究诊断使用有效日期规则/费率时必须设置 --accounting-mode ledger_v2")
-            if not args.formal and args.readiness:
-                raise ValueError("--readiness 只能与 --formal 一起使用")
-            identity_path = _configured_path(config, "security_identity_events_file", args.identity_events)
-            identity_events = read_security_identity_events(identity_path) if identity_path else None
-            corporate_actions_path = Path(args.corporate_actions).expanduser() if args.corporate_actions else DEFAULT_CORPORATE_ACTIONS
-            if not corporate_actions_path.is_absolute():
-                corporate_actions_path = REPO_ROOT / corporate_actions_path
-            corporate_actions = read_corporate_actions(corporate_actions_path)
-            accounting_event_bundle = None
-            accounting_event_path = None
-            if args.accounting_events:
-                accounting_event_path = Path(args.accounting_events).expanduser()
-                if not accounting_event_path.is_absolute():
-                    accounting_event_path = REPO_ROOT / accounting_event_path
-                accounting_event_path = accounting_event_path.resolve()
-                accounting_event_bundle = read_accounting_event_csv(accounting_event_path)
-            opening_snapshot = None
-            opening_snapshot_path = None
-            opening_snapshot_sha256 = None
-            if args.accounting_opening_snapshot:
-                opening_snapshot_path = Path(args.accounting_opening_snapshot).expanduser()
-                if not opening_snapshot_path.is_absolute():
-                    opening_snapshot_path = REPO_ROOT / opening_snapshot_path
-                opening_snapshot_path = opening_snapshot_path.resolve()
-                opening_snapshot_sha256 = sha256_file(opening_snapshot_path)
-                opening_snapshot = read_ledger_snapshot(opening_snapshot_path)
-            backtest_checkpoint = None
-            backtest_checkpoint_path = None
-            backtest_checkpoint_file_sha256 = None
-            if args.backtest_checkpoint:
-                backtest_checkpoint_path = Path(args.backtest_checkpoint).expanduser()
-                if not backtest_checkpoint_path.is_absolute():
-                    backtest_checkpoint_path = REPO_ROOT / backtest_checkpoint_path
-                backtest_checkpoint_path = backtest_checkpoint_path.resolve()
-                backtest_checkpoint_file_sha256 = sha256_file(backtest_checkpoint_path)
-                backtest_checkpoint = read_backtest_checkpoint(backtest_checkpoint_path)
-            trading_calendar_path = None
-            trading_calendar_sha256 = None
-            trading_calendar = None
-            if args.trading_calendar:
-                trading_calendar_path = Path(args.trading_calendar).expanduser()
-                if not trading_calendar_path.is_absolute():
-                    trading_calendar_path = REPO_ROOT / trading_calendar_path
-                trading_calendar_path = trading_calendar_path.resolve()
-                trading_calendar_sha256 = sha256_file(trading_calendar_path)
-                trading_calendar = pd.read_csv(trading_calendar_path, dtype=str, keep_default_na=False)
-            readiness_report = None
-            expected_readiness_hashes = None
-            readiness_context = None
-            evaluation_start = args.evaluation_start
-            evaluation_end = args.evaluation_end
-            if args.formal:
-                required_formal = {
-                    "--readiness": args.readiness,
-                    "--readiness-universe": args.readiness_universe,
-                    "--out-date-evidence": args.out_date_evidence,
-                    "--unknown-type-review": args.unknown_type_review,
-                    "--unknown-type-bars": args.unknown_type_bars,
-                    "--corporate-actions": args.corporate_actions,
-                    "--corporate-action-coverage": args.corporate_action_coverage,
-                    "--market-rules": args.market_rules,
-                    "--fees": args.fees,
-                    "--benchmark-data": args.benchmark_data,
-                    "--evaluation-start": evaluation_start,
-                    "--evaluation-end": evaluation_end,
-                }
-                missing_formal = [name for name, value in required_formal.items() if not value]
-                if missing_formal:
-                    raise ValueError("正式基线缺少参数：" + ", ".join(missing_formal))
-                if not args.prevalidated_quality:
-                    raise ValueError(
-                        "正式基线必须提供 --prevalidated-quality，且 --data 必须是同次 universe-audit 生成的过滤行情"
-                    )
-                quality_for_hash_value = args.prevalidated_quality
-                if not identity_path:
-                    raise ValueError("正式基线必须提供证券身份事件表")
-                def formal_path(value: str) -> Path:
-                    """解析正式基线审计输入路径。参数：value 为命令行路径。返回：绝对路径或仓库相对路径；该解析不代表文件门控通过。"""
-                    path = Path(value).expanduser()
-                    return path if path.is_absolute() else REPO_ROOT / path
-                quality_for_hash = formal_path(quality_for_hash_value)
-                if args.readiness_quality:
-                    readiness_quality_path = formal_path(args.readiness_quality)
-                    if sha256_file(quality_for_hash) != sha256_file(readiness_quality_path):
-                        raise ValueError("--readiness-quality 必须与 --prevalidated-quality 指向内容相同的点时质量报告")
-                config_for_hash = formal_path(args.config) if args.config else REPO_ROOT / "configs" / "default.toml"
-                data_for_hash = formal_path(args.data)
-                readiness_universe = formal_path(args.readiness_universe)
-                readiness_path = formal_path(args.readiness)
-                actions_for_hash = formal_path(args.corporate_actions)
-                action_coverage_for_hash = formal_path(args.corporate_action_coverage)
-                rules_for_hash = formal_path(args.market_rules)
-                fees_for_hash = formal_path(args.fees)
-                benchmark_for_hash = formal_path(args.benchmark_data)
-                unknown_review_for_hash = formal_path(args.unknown_type_review)
-                unknown_summary_for_hash = (
-                    formal_path(args.unknown_type_summary)
-                    if args.unknown_type_summary
-                    else unknown_review_for_hash.with_suffix(unknown_review_for_hash.suffix + ".summary.json")
-                )
-                unknown_bars_for_hash = formal_path(args.unknown_type_bars)
-                if not readiness_universe.is_dir():
-                    raise ValueError("--readiness-universe 必须是完整股票池快照目录")
-                expected_readiness_hashes = readiness_input_hashes(
-                    data=data_for_hash,
-                    point_in_time_quality=quality_for_hash,
-                    universe=readiness_universe,
-                    identity_events=identity_path,
-                    out_date_evidence=formal_path(args.out_date_evidence),
-                    unknown_type_review=unknown_review_for_hash,
-                    unknown_type_summary=unknown_summary_for_hash,
-                    unknown_type_bars=unknown_bars_for_hash,
-                    corporate_actions=actions_for_hash,
-                    corporate_action_coverage=action_coverage_for_hash,
-                    market_rules=rules_for_hash,
-                    fees=fees_for_hash,
-                    benchmark=benchmark_for_hash,
-                    config=config_for_hash,
-                )
-                readiness_context = {
-                    "data": data_for_hash,
-                    "point_in_time_quality": quality_for_hash,
-                    "universe": readiness_universe,
-                    "identity_events": identity_path,
-                    "out_date_evidence": formal_path(args.out_date_evidence),
-                    "unknown_type_review": unknown_review_for_hash,
-                    "unknown_type_summary": unknown_summary_for_hash,
-                    "unknown_type_bars": unknown_bars_for_hash,
-                    "corporate_actions": actions_for_hash,
-                    "corporate_action_coverage": action_coverage_for_hash,
-                    "market_rules": rules_for_hash,
-                    "fees": fees_for_hash,
-                    "benchmark": benchmark_for_hash,
-                    "config": config_for_hash,
-                }
-                readiness_report = json.loads(readiness_path.read_text(encoding="utf-8"))
-            prevalidated_quality = None
-            source_data_sha256 = None
-            mutate_input = False
-            quality_argument = args.prevalidated_quality or (args.readiness_quality if args.formal else None)
-            if quality_argument:
-                if args.prevalidated_quality and (args.universe or args.security_master):
-                    raise ValueError("--prevalidated-quality 仅用于已完成点时股票池过滤与证券主数据校验的规范 CSV")
-                quality_path = Path(quality_argument)
-                if not quality_path.is_absolute():
-                    quality_path = REPO_ROOT / quality_path
-                prevalidated_quality = json.loads(quality_path.read_text(encoding="utf-8"))
-                if not prevalidated_quality.get("healthy"):
-                    raise ValueError("提供的预验证质量报告未通过")
-                bars_path = Path(args.data)
-                if not bars_path.is_absolute():
-                    bars_path = REPO_ROOT / bars_path
-                bars = read_bars(bars_path, compact=True)
-                digest = hashlib.sha256()
-                with bars_path.open("rb") as source:
-                    for block in iter(lambda: source.read(1024 * 1024), b""):
-                        digest.update(block)
-                source_data_sha256 = digest.hexdigest()
-                if prevalidated_quality.get("data_sha256") != source_data_sha256:
-                    raise ValueError("预验证报告与 --data 文件 SHA-256 不一致；请对该点时行情重新运行 universe-audit")
-                mutate_input = True
-            else:
-                bars_path = Path(args.data).expanduser()
-                if not bars_path.is_absolute():
-                    bars_path = REPO_ROOT / bars_path
-                bars_path = bars_path.resolve()
-                bars = read_bars(bars_path)
-                source_data_sha256 = sha256_file(bars_path)
-            if quality_argument:
-                bars_path = Path(args.data).expanduser()
-                if not bars_path.is_absolute():
-                    bars_path = REPO_ROOT / bars_path
-                bars_path = bars_path.resolve()
-            universe_summary = None
-            universe_discrepancies = None
-            if args.universe:
-                universe_path = Path(args.universe)
-                if not universe_path.is_absolute():
-                    universe_path = REPO_ROOT / universe_path
-                if universe_path.is_dir():
-                    universe_path = universe_path / "securities_by_date.csv"
-                membership = pd.read_csv(universe_path, dtype=str, keep_default_na=False)
-                bars, universe_summary, universe_discrepancies = filter_bars_to_point_in_time_universe(
-                    bars, membership, security_identity_events=identity_events,
-                )
-                reconciliation = universe_summary["reconciliation_quality"]
-                if not reconciliation["healthy"]:
-                    raise ValueError(
-                        "点时股票池对账未通过，不能把该结果作为正式基线："
-                        + "; ".join(reconciliation["errors"])
-                        + "；请先运行 universe-audit 并核对逐条差异"
-                    )
-                if bars.empty:
-                    raise ValueError("每日股票池与行情没有交集，无法回测")
-            if args.security_master:
-                bars = apply_security_master(bars, pd.read_csv(args.security_master))
-            benchmark = read_bars(args.benchmark_data) if args.benchmark_data else None
-            research_market_rules = None
-            research_fee_schedule = None
-            research_market_rules_path = None
-            research_fee_schedule_path = None
-            research_market_rules_sha256 = None
-            research_fee_schedule_sha256 = None
-            if not args.formal and args.market_rules and args.fees:
-                rules_path = Path(args.market_rules).expanduser()
-                fees_path = Path(args.fees).expanduser()
-                if not rules_path.is_absolute():
-                    rules_path = REPO_ROOT / rules_path
-                if not fees_path.is_absolute():
-                    fees_path = REPO_ROOT / fees_path
-                research_market_rules_path = rules_path.resolve()
-                research_fee_schedule_path = fees_path.resolve()
-                research_market_rules_sha256 = sha256_file(research_market_rules_path)
-                research_fee_schedule_sha256 = sha256_file(research_fee_schedule_path)
-                research_market_rules = pd.read_csv(rules_path, dtype=str, keep_default_na=False)
-                research_fee_schedule = pd.read_csv(fees_path, dtype=str, keep_default_na=False)
+
+            # 1. 参数准入、正式 readiness 重建、文件读取和诊断输入组装。
+            prepared = prepare_backtest_inputs(args, config, REPO_ROOT)
+
+            # 2. 保持回测引擎签名与策略计算口径不变。
             run_started_at_utc = datetime.now(timezone.utc).isoformat()
-            result = run_backtest(
-                bars,
-                args.cash,
-                config,
-                benchmark_frame=benchmark,
-                prevalidated_quality=prevalidated_quality,
-                source_data_sha256=source_data_sha256,
-                security_identity_events=identity_events,
-                corporate_actions=corporate_actions,
-                mutate_input=mutate_input,
-                formal=args.formal,
-                readiness_report=readiness_report,
-                readiness_input_hashes=expected_readiness_hashes,
-                evaluation_start=evaluation_start,
-                evaluation_end=evaluation_end,
-                readiness_context=readiness_context,
-                accounting_mode=args.accounting_mode,
-                market_rule_schedule=research_market_rules,
-                fee_schedule=research_fee_schedule,
-                accounting_events=accounting_event_bundle.events if accounting_event_bundle else None,
-                dividend_tax_cny_by_event=(
-                    accounting_event_bundle.dividend_tax_cny_by_event if accounting_event_bundle else None
-                ),
-                dividend_tax_treatment_by_event=(
-                    accounting_event_bundle.dividend_tax_treatment_by_event if accounting_event_bundle else None
-                ),
-                dividend_payment_withholding_per_share_cny_by_event=(
-                    accounting_event_bundle.dividend_payment_withholding_per_share_cny_by_event
-                    if accounting_event_bundle else None
-                ),
-                rights_offering_decisions_by_event=(
-                    accounting_event_bundle.rights_offering_decisions_by_event
-                    if accounting_event_bundle else None
-                ),
-                opening_accounting_snapshot=opening_snapshot,
-                backtest_checkpoint=backtest_checkpoint,
-                trading_calendar=trading_calendar,
-                source_data_path=bars_path,
-            )
+            result = run_backtest(prepared.bars, args.cash, config, **prepared.engine_kwargs)
             run_completed_at_utc = datetime.now(timezone.utc).isoformat()
-            if sha256_file(bars_path) != source_data_sha256:
-                raise ValueError("回测期间当前窗口行情文件发生变化；本次实验结果不予保存")
-            if opening_snapshot_path is not None:
-                if sha256_file(opening_snapshot_path) != opening_snapshot_sha256:
-                    raise ValueError("回测期间期初账本快照文件发生变化；本次实验结果不予保存")
-                result["metrics"]["accounting_opening_snapshot_file_sha256"] = opening_snapshot_sha256
-            if backtest_checkpoint_path is not None:
-                if sha256_file(backtest_checkpoint_path) != backtest_checkpoint_file_sha256:
-                    raise ValueError("回测期间 backtest checkpoint 文件发生变化；本次实验结果不予保存")
-                if (
-                    backtest_checkpoint is not None
-                    and backtest_checkpoint.source_data_path
-                    and sha256_file(backtest_checkpoint.source_data_path)
-                    != backtest_checkpoint.last_window_data_sha256
-                ):
-                    raise ValueError("checkpoint 绑定的历史行情文件在回测期间发生变化；本次实验结果不予保存")
-                result["metrics"]["backtest_checkpoint_input_file_sha256"] = backtest_checkpoint_file_sha256
-            if trading_calendar_path is not None:
-                if sha256_file(trading_calendar_path) != trading_calendar_sha256:
-                    raise ValueError("回测期间交易日历文件发生变化；本次实验结果不予保存")
-                result["metrics"]["trading_calendar_input_sha256"] = trading_calendar_sha256
-            if accounting_event_bundle is not None:
-                if sha256_file(accounting_event_path) != accounting_event_bundle.source_csv_sha256:
-                    raise ValueError("回测期间公司行动事件 CSV 发生变化；本次实验结果不予保存")
-                for _, source in accounting_event_bundle.source_audit.iterrows():
-                    if sha256_file(source["source_archive_file"]) != source["observed_sha256"]:
-                        raise ValueError(f"回测期间来源原件发生变化：{source['source_id']}；本次实验结果不予保存")
-                result["metrics"]["accounting_event_csv_sha256"] = accounting_event_bundle.source_csv_sha256
-                result["metrics"]["accounting_event_count"] = len(accounting_event_bundle.events)
-                source_audit = accounting_event_bundle.source_audit
-                result["metrics"]["accounting_event_evidence"] = {
-                    "formal_evidence_declaration_complete": accounting_event_bundle.formal_evidence_declaration_complete,
-                    "review_basis_counts": {
-                        str(key): int(value)
-                        for key, value in source_audit["review_basis"].value_counts().items()
-                    },
-                    "time_evidence_basis_counts": {
-                        str(key): int(value)
-                        for key, value in source_audit["time_evidence_basis"].value_counts().items()
-                    },
-                    "formal_evidence_blocked_event_ids": source_audit.loc[
-                        ~source_audit["formal_evidence_declaration_complete"].astype(bool), "event_id"
-                    ].astype(str).tolist(),
-                }
-            if universe_summary is not None:
-                result["metrics"]["point_in_time_universe_audit"] = universe_summary
-            if research_market_rules_path is not None and research_fee_schedule_path is not None:
-                if sha256_file(research_market_rules_path) != research_market_rules_sha256:
-                    raise ValueError("回测期间市场规则文件发生变化；本次实验结果不予保存")
-                if sha256_file(research_fee_schedule_path) != research_fee_schedule_sha256:
-                    raise ValueError("回测期间费率文件发生变化；本次实验结果不予保存")
-                result["metrics"]["market_rule_schedule_input_sha256"] = research_market_rules_sha256
-                result["metrics"]["fee_schedule_input_sha256"] = research_fee_schedule_sha256
-            experiment = str(result["metrics"]["experiment_id"])
-            folder = REPO_ROOT / "outputs" / "experiments" / experiment
-            folder.mkdir(parents=True, exist_ok=True)
-            if accounting_event_bundle is not None and accounting_event_path is not None:
-                shutil.copyfile(accounting_event_path, folder / "accounting_events.csv")
-                accounting_event_bundle.source_audit.to_csv(folder / "accounting_event_source_audit.csv", index=False)
-            if opening_snapshot_path is not None:
-                shutil.copyfile(opening_snapshot_path, folder / "accounting_opening_snapshot.json")
-            if backtest_checkpoint_path is not None:
-                shutil.copyfile(backtest_checkpoint_path, folder / "backtest_opening_checkpoint.json")
-            if trading_calendar_path is not None:
-                shutil.copyfile(trading_calendar_path, folder / "trading_calendar.csv")
-            if research_market_rules_path is not None and research_fee_schedule_path is not None:
-                shutil.copyfile(research_market_rules_path, folder / "market_rule_schedule.csv")
-                shutil.copyfile(research_fee_schedule_path, folder / "fee_schedule.csv")
-            _write_json(result["metrics"], folder / "metrics.json")
-            result["equity_curve"].to_csv(folder / "equity_curve.csv", index=False)
-            candidate_pool_path = folder / "candidate-pool-by-signal.csv"
-            result["candidate_pool"].to_csv(candidate_pool_path, index=False)
-            candidate_pool_sha256 = sha256_file(candidate_pool_path)
-            result["metrics"]["candidate_pool_file_sha256"] = candidate_pool_sha256
-            _write_json(result["metrics"], folder / "metrics.json")
-            result["trades"].to_csv(folder / "trades.csv", index=False)
-            result["blocked_orders"].to_csv(folder / "blocked_orders.csv", index=False)
-            result["security_events"].to_csv(folder / "security_events.csv", index=False)
-            result["open_positions"].to_csv(folder / "open_positions.csv", index=False)
-            if "accounting_journal" in result:
-                result["accounting_journal"].to_csv(folder / "accounting_journal.csv", index=False)
-            if "accounting_snapshot" in result:
-                snapshot = result["accounting_snapshot"]
-                _write_json(asdict(snapshot) if is_dataclass(snapshot) else snapshot, folder / "accounting_snapshot.json")
-            if "backtest_checkpoint" in result:
-                checkpoint_path = folder / "backtest_checkpoint.json"
-                _write_json(result["backtest_checkpoint"].to_dict(), checkpoint_path)
-                result["metrics"]["backtest_checkpoint_file_sha256"] = sha256_file(checkpoint_path)
-                _write_json(result["metrics"], folder / "metrics.json")
-            if universe_summary is not None:
-                _write_json(universe_summary, folder / "point_in_time_universe_audit.json")
-                universe_discrepancies.to_csv(folder / "point_in_time_universe_discrepancies.csv", index=False)
-            (folder / "config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            _write_json({
-                "schema_version": 1,
-                "manifest_type": "BACKTEST_RUNTIME_ARTIFACT_MANIFEST",
-                "experiment_id": experiment,
-                "run_started_at_utc": run_started_at_utc,
-                "run_completed_at_utc": run_completed_at_utc,
-                "created_at_utc": datetime.now(timezone.utc).isoformat(),
-                "runtime_artifacts": {
-                    "candidate-pool-by-signal.csv": {
-                        "path": "candidate-pool-by-signal.csv",
-                        "sha256": candidate_pool_sha256,
-                        "row_count": int(len(result["candidate_pool"])),
-                        "signal_dates": sorted(result["candidate_pool"]["signal_date"].astype(str).unique().tolist()),
-                        "generation_source": "candidate rows captured from rank_precomputed_day inside run_backtest and sealed by this CLI run output manifest",
-                        "generation_timestamp_precision": "within_run_interval_only; per-row historical publication time is not proved",
-                    }
-                },
-                "input_bindings": {
-                    "source_input_file_sha256": result["metrics"].get("current_window_input_file_sha256"),
-                    "normalized_data_version_sha256": result["metrics"].get("data_version_sha256"),
-                    "config_sha256": result["metrics"].get("config_sha256"),
-                    "code_commit": result["metrics"].get("git_commit"),
-                    "code_worktree_dirty": result["metrics"].get("git_dirty"),
-                },
-                "authenticity": {
-                    "manifest_signature": "UNSIGNED",
-                    "trusted_external_timestamp": "UNVERIFIED",
-                    "meaning": "The manifest binds the candidate artifact produced by this CLI run; it is not tamper-proof proof of wall-clock creation time or vendor availability.",
-                },
-                "result_type": result["metrics"].get("result_type"),
-                "broker_connected": False,
-                "orders_generated": False,
-            }, folder / "experiment-manifest.json")
-            _write_json(result["metrics"], REPO_ROOT / "outputs" / "backtest_metrics.json")
-            shutil.copyfile(folder / "trades.csv", REPO_ROOT / "outputs" / "trades.csv")
-            shutil.copyfile(folder / "equity_curve.csv", REPO_ROOT / "outputs" / "equity_curve.csv")
+
+            # 3. 再核输入哈希并发布已完成的实验产物。
+            prepared.verify_after_run(result)
+            folder, published_metrics = write_backtest_artifacts(
+                REPO_ROOT / "outputs",
+                result,
+                config,
+                run_started_at_utc=run_started_at_utc,
+                run_completed_at_utc=run_completed_at_utc,
+                input_copies=prepared.artifact_inputs,
+                accounting_event_source_audit=(
+                    prepared.accounting_event_bundle.source_audit
+                    if prepared.accounting_event_bundle is not None else None
+                ),
+                universe_summary=prepared.universe_summary,
+                universe_discrepancies=prepared.universe_discrepancies,
+            )
             print(json.dumps({
                 "experiment_dir": str(folder),
-                "metrics": _console_metrics_summary(result["metrics"]),
+                "metrics": _console_metrics_summary(published_metrics),
             }, ensure_ascii=False, indent=2))
             return 0
 
