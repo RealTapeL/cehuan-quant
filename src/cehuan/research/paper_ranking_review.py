@@ -17,7 +17,7 @@ import pandas as pd
 from cehuan.data.canonical import canonical_symbol
 from cehuan.research.real_market_summary import REPO_ROOT, sha256_file
 from cehuan.research.research_agent import ModelReply, resolve_research_model
-from cehuan.research.research_cycle import _read_settings
+from cehuan.research.agent_settings import read_agent_settings
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -981,7 +981,7 @@ def run_paper_ranking_review(
     model_review: dict[str, Any] | None = None
     status = "BLOCKED_CONFIGURATION_MISSING_NO_REQUEST"
     try:
-        settings = _read_settings(agent_config_path or DEFAULT_AGENT_CONFIG)
+        settings = read_agent_settings(agent_config_path or DEFAULT_AGENT_CONFIG)
         model, resolved = resolve_research_model(settings, "llm")
     except ValueError:
         audit["failure_code"] = "MISSING_OR_INVALID_LLM_CONFIGURATION"

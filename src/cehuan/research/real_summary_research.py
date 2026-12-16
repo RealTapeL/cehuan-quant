@@ -28,7 +28,7 @@ from cehuan.research.research_agent import (
     resolve_research_model,
     validate_strategy_research_input,
 )
-from cehuan.research.research_cycle import _read_settings
+from cehuan.research.agent_settings import read_agent_settings
 
 
 DEFAULT_OBJECTIVE = (
@@ -362,7 +362,7 @@ def run_real_summary_research(*, output_root: str | Path = "outputs/real-market-
     _write_json(agent_input, input_path)
     input_digest = sha256_file(input_path)
 
-    settings = _read_settings(agent_config_path)
+    settings = read_agent_settings(agent_config_path)
     retry_limit = int(settings.get("max_model_retries", 1)) if max_retries is None else max_retries
     if retry_limit < 0 or retry_limit > 1:
         raise ValueError("本次真实摘要研究最多允许 1 次受控校验重试")

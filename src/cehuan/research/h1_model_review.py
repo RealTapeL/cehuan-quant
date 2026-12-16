@@ -18,7 +18,7 @@ import pandas as pd
 
 from cehuan.research.real_market_summary import REPO_ROOT, sha256_file
 from cehuan.research.research_agent import ModelReply, resolve_research_model
-from cehuan.research.research_cycle import _read_settings
+from cehuan.research.agent_settings import read_agent_settings
 
 
 DEFAULT_RESEARCH_RUN = Path("outputs/real-market-research/real-research-20261106T141616-e1176e88")
@@ -845,7 +845,7 @@ def run_h1_model_review(*, research_run_dir: str | Path = DEFAULT_RESEARCH_RUN,
         _write_json(model_quality, out_dir / "model-quality-audit.json")
     else:
         try:
-            settings = _read_settings(agent_config_path)
+            settings = read_agent_settings(agent_config_path)
             model, resolved = resolve_research_model(settings, "llm")
         except ValueError as exc:
             audit["configuration_error"] = str(exc)

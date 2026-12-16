@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import math
-import tomllib
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +15,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from cehuan.research.controlled_experiments import build_experiment_capabilities, run_candidate_experiment
+from cehuan.research.agent_settings import read_agent_settings
 from cehuan.research.research_agent import (
     generate_validated_hypothesis,
     resolve_research_model,
@@ -28,7 +28,6 @@ from cehuan.research.synthetic_cycle import (
 )
 
 
-DEFAULT_AGENT_CONFIG = Path(__file__).resolve().parents[3] / "configs" / "research_agent.toml"
 RESEARCH_AGENT_INPUT_EXAMPLE = Path(__file__).resolve().parents[3] / "examples" / "strategy-research-agent-input.synthetic.json"
 
 
@@ -40,17 +39,6 @@ def _sha256_bytes(value: bytes) -> str:
 def _canonical_digest(value: object) -> str:
     """将 JSON 兼容对象按稳定序列化口径生成摘要。参数：value 为待绑定对象。返回：SHA-256 字符串；不可序列化值由 JSON 编码器拒绝。"""
     return _sha256_bytes(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8"))
-
-
-def _read_settings(path: str | Path | None) -> dict[str, Any]:
-    """读取可选研究 Agent 设置文件。参数：path 为配置路径，None 时使用项目默认设置。返回：设置映射；缺失或 TOML 格式错误时抛出读取/解析异常。"""
-    config_path = Path(path).expanduser().resolve() if path else DEFAULT_AGENT_CONFIG
-    with config_path.open("rb") as handle:
-        settings = tomllib.load(handle)
-    agent = settings.get("agent")
-    if not isinstance(agent, dict):
-        raise ValueError("research agent TOML 必须包含 [agent]")
-    return agent
 
 
 def _build_input(
@@ -372,7 +360,7 @@ def run_research_cycle(
     local_now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
     if local_now.tzinfo is None:
         local_now = local_now.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
-    settings = _read_settings(agent_config_path)
+    settings = read_agent_settings(agent_config_path)
     max_hypotheses = int(settings.get("max_hypotheses_per_cycle", 2))
     max_experiments = int(settings.get("max_experiments_per_cycle", 1))
     max_retries = int(settings.get("max_model_retries", 1))

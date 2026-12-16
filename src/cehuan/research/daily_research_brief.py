@@ -18,7 +18,7 @@ from cehuan.config import load_config
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.research.controlled_experiments import build_experiment_capabilities, review_research_proposal
 from cehuan.research.paper_ranking_review import build_paper_ranking_facts
-from cehuan.research.research_cycle import _read_settings
+from cehuan.research.agent_settings import read_agent_settings
 from cehuan.research.research_agent import (
     ModelReply,
     ResearchHypothesisRejected,
@@ -581,7 +581,7 @@ def run_daily_research_brief(
             model_audit["input_sha256"] = input_digest
             model: ResearchModel | None = None
             try:
-                settings = _read_settings(agent_config_path or DEFAULT_AGENT_CONFIG)
+                settings = read_agent_settings(agent_config_path or DEFAULT_AGENT_CONFIG)
                 if model_mode == "stub":
                     model = _DailyBriefStubModel()
                 else:
