@@ -43,6 +43,31 @@ class FormalReadinessInputs:
 
 
 @dataclass
+class BacktestAccountingInputs:
+    """先于正式 readiness 门控读取的身份、公司行动及续跑输入。
+
+    旧 CLI 的顺序是在正式基线参数校验前读取这些基础账务来源；保留该顺序可
+    维持文件缺失时的错误优先级。对象只承载读取结果，不代表适用性已经核验。
+    """
+
+    identity_path: Path | None
+    identity_events: pd.DataFrame | None
+    corporate_actions_path: Path
+    corporate_actions: pd.DataFrame
+    accounting_event_path: Path | None
+    accounting_event_bundle: AccountingEventBundle | None
+    opening_snapshot_path: Path | None
+    opening_snapshot_sha256: str | None
+    opening_snapshot: Any | None
+    checkpoint_path: Path | None
+    checkpoint_sha256: str | None
+    checkpoint: Any | None
+    trading_calendar_path: Path | None
+    trading_calendar_sha256: str | None
+    trading_calendar: pd.DataFrame | None
+
+
+@dataclass
 class BacktestInputFiles:
     """从命令行路径读取的原始输入及其文件位置。
 
@@ -181,6 +206,37 @@ def _repo_path(value: str | Path, repo_root: Path) -> Path:
     return (path if path.is_absolute() else repo_root / path).resolve()
 
 
+def read_backtest_accounting_inputs(args: Any, config: Mapping[str, Any], repo_root: Path) -> BacktestAccountingInputs:
+    """读取旧 CLI 在正式准入检查前解析的证券身份和账务输入。"""
+    identity_value = args.identity_events or config.get("data", {}).get("security_identity_events_file")
+    identity_path = _repo_path(identity_value, repo_root) if identity_value else None
+    identity_events = read_security_identity_events(identity_path) if identity_path else None
+    corporate_actions_path = _repo_path(args.corporate_actions or DEFAULT_CORPORATE_ACTIONS, repo_root)
+    corporate_actions = read_corporate_actions(corporate_actions_path)
+
+    accounting_event_path = _repo_path(args.accounting_events, repo_root) if args.accounting_events else None
+    accounting_bundle = read_accounting_event_csv(accounting_event_path) if accounting_event_path else None
+    opening_path = _repo_path(args.accounting_opening_snapshot, repo_root) if args.accounting_opening_snapshot else None
+    opening_hash = sha256_file(opening_path) if opening_path else None
+    opening_snapshot = read_ledger_snapshot(opening_path) if opening_path else None
+    checkpoint_path = _repo_path(args.backtest_checkpoint, repo_root) if args.backtest_checkpoint else None
+    checkpoint_hash = sha256_file(checkpoint_path) if checkpoint_path else None
+    checkpoint = read_backtest_checkpoint(checkpoint_path) if checkpoint_path else None
+    calendar_path = _repo_path(args.trading_calendar, repo_root) if args.trading_calendar else None
+    calendar_hash = sha256_file(calendar_path) if calendar_path else None
+    calendar = pd.read_csv(calendar_path, dtype=str, keep_default_na=False) if calendar_path else None
+    return BacktestAccountingInputs(
+        identity_path=identity_path, identity_events=identity_events,
+        corporate_actions_path=corporate_actions_path, corporate_actions=corporate_actions,
+        accounting_event_path=accounting_event_path, accounting_event_bundle=accounting_bundle,
+        opening_snapshot_path=opening_path, opening_snapshot_sha256=opening_hash,
+        opening_snapshot=opening_snapshot,
+        checkpoint_path=checkpoint_path, checkpoint_sha256=checkpoint_hash, checkpoint=checkpoint,
+        trading_calendar_path=calendar_path, trading_calendar_sha256=calendar_hash,
+        trading_calendar=calendar,
+    )
+
+
 def validate_backtest_mode(args: Any) -> None:
     """检查正式/诊断模式与可选输入之间的使用契约，不读取文件。"""
     if args.formal and args.diagnostic:
@@ -290,29 +346,9 @@ def rebuild_formal_readiness(
 
 
 def read_backtest_input_files(
-    args: Any, config: Mapping[str, Any], repo_root: Path, formal: FormalReadinessInputs,
+    args: Any, repo_root: Path, accounting: BacktestAccountingInputs,
 ) -> BacktestInputFiles:
     """按来源路径读取冻结输入；本阶段不应用市场或选股语义转换。"""
-    identity_value = args.identity_events or config.get("data", {}).get("security_identity_events_file")
-    identity_path = _repo_path(identity_value, repo_root) if identity_value else None
-    identity_events = read_security_identity_events(identity_path) if identity_path else None
-    corporate_actions_path = _repo_path(
-        args.corporate_actions or DEFAULT_CORPORATE_ACTIONS, repo_root,
-    )
-    corporate_actions = read_corporate_actions(corporate_actions_path)
-
-    accounting_event_path = _repo_path(args.accounting_events, repo_root) if args.accounting_events else None
-    accounting_bundle = read_accounting_event_csv(accounting_event_path) if accounting_event_path else None
-    opening_path = _repo_path(args.accounting_opening_snapshot, repo_root) if args.accounting_opening_snapshot else None
-    opening_hash = sha256_file(opening_path) if opening_path else None
-    opening_snapshot = read_ledger_snapshot(opening_path) if opening_path else None
-    checkpoint_path = _repo_path(args.backtest_checkpoint, repo_root) if args.backtest_checkpoint else None
-    checkpoint_hash = sha256_file(checkpoint_path) if checkpoint_path else None
-    checkpoint = read_backtest_checkpoint(checkpoint_path) if checkpoint_path else None
-    calendar_path = _repo_path(args.trading_calendar, repo_root) if args.trading_calendar else None
-    calendar_hash = sha256_file(calendar_path) if calendar_path else None
-    calendar = pd.read_csv(calendar_path, dtype=str, keep_default_na=False) if calendar_path else None
-
     quality_argument = args.prevalidated_quality or (args.readiness_quality if args.formal else None)
     mutate_input = False
     quality = None
@@ -356,14 +392,19 @@ def read_backtest_input_files(
     return BacktestInputFiles(
         bars_path=bars_path, bars=bars, source_data_sha256=source_hash,
         prevalidated_quality=quality, mutate_input=mutate_input,
-        identity_path=identity_path, identity_events=identity_events,
-        corporate_actions_path=corporate_actions_path, corporate_actions=corporate_actions,
-        accounting_event_path=accounting_event_path, accounting_event_bundle=accounting_bundle,
-        opening_snapshot_path=opening_path, opening_snapshot_sha256=opening_hash,
-        opening_snapshot=opening_snapshot,
-        checkpoint_path=checkpoint_path, checkpoint_sha256=checkpoint_hash, checkpoint=checkpoint,
-        trading_calendar_path=calendar_path, trading_calendar_sha256=calendar_hash,
-        trading_calendar=calendar, benchmark=benchmark,
+        identity_path=accounting.identity_path, identity_events=accounting.identity_events,
+        corporate_actions_path=accounting.corporate_actions_path,
+        corporate_actions=accounting.corporate_actions,
+        accounting_event_path=accounting.accounting_event_path,
+        accounting_event_bundle=accounting.accounting_event_bundle,
+        opening_snapshot_path=accounting.opening_snapshot_path,
+        opening_snapshot_sha256=accounting.opening_snapshot_sha256,
+        opening_snapshot=accounting.opening_snapshot,
+        checkpoint_path=accounting.checkpoint_path, checkpoint_sha256=accounting.checkpoint_sha256,
+        checkpoint=accounting.checkpoint,
+        trading_calendar_path=accounting.trading_calendar_path,
+        trading_calendar_sha256=accounting.trading_calendar_sha256,
+        trading_calendar=accounting.trading_calendar, benchmark=benchmark,
         market_rules_path=market_rules_path, market_rules_sha256=market_rules_hash, market_rules=market_rules,
         fees_path=fees_path, fees_sha256=fees_hash, fees=fees,
         universe_path=universe_path, membership=membership,
@@ -452,8 +493,7 @@ def assemble_backtest_inputs(
 def prepare_backtest_inputs(args: Any, config: Mapping[str, Any], repo_root: Path) -> PreparedBacktestInputs:
     """按准入、文件读取、语义组装顺序准备一次回测的全部引擎输入。"""
     validate_backtest_mode(args)
-    identity_value = args.identity_events or config.get("data", {}).get("security_identity_events_file")
-    identity_path = _repo_path(identity_value, repo_root) if identity_value else None
-    formal = rebuild_formal_readiness(args, config, repo_root, identity_path)
-    raw = read_backtest_input_files(args, config, repo_root, formal)
+    accounting = read_backtest_accounting_inputs(args, config, repo_root)
+    formal = rebuild_formal_readiness(args, config, repo_root, accounting.identity_path)
+    raw = read_backtest_input_files(args, repo_root, accounting)
     return assemble_backtest_inputs(args, raw, formal)
