@@ -20,8 +20,8 @@ import pandas as pd
 
 from cehuan.data.baostock_adapter import (
     BaoStockSession,
-    _parse_date,
     normalize_baostock_calendar,
+    normalize_baostock_date,
 )
 from cehuan.data.canonical import BAR_COLUMNS, canonical_symbol, normalize_bar_frame, parse_optional_bool
 from cehuan.data.symbols import canonical_baostock_symbol
@@ -199,7 +199,11 @@ def record_baostock_universe_failure(
     raw_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = work / "checkpoint.json"
     request_log_path = raw_dir / "request_log.jsonl"
-    request = {"start_date": _parse_date(start_date), "end_date": _parse_date(end_date), "snapshot_id": snapshot_id}
+    request = {
+        "start_date": normalize_baostock_date(start_date),
+        "end_date": normalize_baostock_date(end_date),
+        "snapshot_id": snapshot_id,
+    }
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8")) if checkpoint_path.exists() else {
         "request": request,
         "completed_dates": [],
@@ -276,7 +280,7 @@ def create_baostock_universe_snapshot(
     ``bars_path`` 用于行情覆盖核对，``defer_finalize`` 和回调用于分批协调。
     返回快照清单。请求失败、断点哈希变化或目标已存在时会抛异常并保留现场。
     """
-    start, end = _parse_date(start_date), _parse_date(end_date)
+    start, end = normalize_baostock_date(start_date), normalize_baostock_date(end_date)
     if start > end:
         raise ValueError("start_date 必须不晚于 end_date")
     if not snapshot_id or not re.fullmatch(r"[A-Za-z0-9._-]+", snapshot_id) or ".." in snapshot_id:

@@ -602,7 +602,7 @@ class BaoStockSession:
         ``day`` 先规范为 ISO 日期；返回原始成员与供应商状态字段。分页未完成、
         响应错误或日期无效时阻断，不把响应中缺失的代码直接认定为非成员。
         """
-        parsed_day = _parse_date(day)
+        parsed_day = normalize_baostock_date(day)
         return self._query(
             f"query_all_stock({parsed_day})",
             lambda: self.bs.query_all_stock(day=parsed_day),
@@ -927,8 +927,12 @@ def _merge_sorted_bar_chunks(chunk_files: list[Path], output_path: Path) -> dict
             handle.close()
 
 
-def _parse_date(value: str) -> str:
-    """解析日期文本并输出 YYYY-MM-DD；无效日期抛出解析异常。"""
+def normalize_baostock_date(value: str) -> str:
+    """将 BaoStock 请求日期规范为 ``YYYY-MM-DD``。
+
+    接受 pandas 可解析的日期文本及八位紧凑日期；无效日期保留解析器的异常，
+    供行情、日历和点时名单请求在发出网络请求前阻断。
+    """
     parsed = pd.to_datetime(value, format="%Y%m%d" if value.isdigit() and len(value) == 8 else None, errors="raise")
     return parsed.strftime("%Y-%m-%d")
 
@@ -951,8 +955,8 @@ def _create_baostock_snapshot_chunk(
     元数据请求记录以减少重复调用。返回快照路径与 manifest；代码数超限、日期无效、
     请求失败或输出冲突时拒绝完成，失败临时目录按实现清理。
     """
-    start = _parse_date(start_date)
-    end = _parse_date(end_date)
+    start = normalize_baostock_date(start_date)
+    end = normalize_baostock_date(end_date)
     if start > end:
         raise ValueError("start_date 必须不晚于 end_date")
     normalized_symbols = list(dict.fromkeys(canonical_symbol(symbol) for symbol in symbols))
@@ -1169,7 +1173,7 @@ def create_baostock_snapshot(
     ``batch_size`` 限制单批证券数，``max_batches`` 可限制本次处理批数，``resume``
     仅续跑匹配的未完成快照。返回聚合快照清单；完整历史覆盖不能由固定代码列表本身证明。
     """
-    start, end = _parse_date(start_date), _parse_date(end_date)
+    start, end = normalize_baostock_date(start_date), normalize_baostock_date(end_date)
     if start > end:
         raise ValueError("start_date 必须不晚于 end_date")
     normalized_symbols = list(dict.fromkeys(canonical_symbol(symbol) for symbol in symbols))

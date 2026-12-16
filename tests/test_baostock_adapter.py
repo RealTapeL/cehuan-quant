@@ -15,10 +15,24 @@ from cehuan.data.baostock_adapter import (
     _safe_baostock_send_msg,
     create_baostock_snapshot,
     normalize_baostock_calendar,
+    normalize_baostock_date,
     normalize_baostock_history,
     normalize_baostock_index,
 )
 from cehuan.data.symbols import canonical_baostock_symbol
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("20261217", "2026-12-17"), ("2026-12-17", "2026-12-17")],
+)
+def test_normalize_baostock_date_is_public_shared_request_contract(value, expected):
+    assert normalize_baostock_date(value) == expected
+
+
+def test_normalize_baostock_date_rejects_invalid_value_before_request():
+    with pytest.raises((ValueError, TypeError)):
+        normalize_baostock_date("not-a-date")
 
 
 def test_baostock_pagination_silent_stop_is_classified_as_transport_failure():
