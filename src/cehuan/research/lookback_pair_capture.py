@@ -20,6 +20,7 @@ from cehuan.data.baostock_adapter import (
 )
 from cehuan.data.canonical import BAR_COLUMNS, canonical_symbol, normalize_bar_frame, write_bars
 from cehuan.data.calendar import normalize_trading_calendar
+from cehuan.data.symbols import canonical_baostock_symbol
 from cehuan.research.lookback_pair import EXPERIMENT_ID, FIXED_SYMBOLS
 
 
@@ -570,7 +571,7 @@ def _response_validation_error(
             return "证券基础资料含空代码或重复代码"
         if ":" in key:
             expected_symbol = key.split(":", 1)[1]
-            canonical_codes = set(frame["code"].map(_canonical_baostock_symbol).astype(str))
+            canonical_codes = set(frame["code"].map(canonical_baostock_symbol).astype(str))
             if canonical_codes != {expected_symbol} or len(frame) != 1:
                 return "单证券基础资料响应与请求代码不一致"
     if key.startswith("membership:"):
@@ -578,7 +579,7 @@ def _response_validation_error(
         if codes.eq("").any() or codes.duplicated().any():
             return "每日证券名单含空代码或重复代码"
         try:
-            canonical_codes = frame["code"].map(_canonical_baostock_symbol)
+            canonical_codes = frame["code"].map(canonical_baostock_symbol)
         except (TypeError, ValueError):
             return "每日证券名单含无法规范化的证券代码"
         if canonical_codes.duplicated().any():
@@ -656,10 +657,10 @@ def _seal_capture(
     basic_map: dict[str, pd.Series] = {}
     basic_duplicates: set[str] = set()
     if not basics.empty and "code" in basics:
-        canonical_basics = basics["code"].map(_canonical_baostock_symbol)
+        canonical_basics = basics["code"].map(canonical_baostock_symbol)
         basic_duplicates = set(canonical_basics[canonical_basics.duplicated(keep=False)].astype(str))
         for _, row in basics.iterrows():
-            basic_map[_canonical_baostock_symbol(row["code"])] = row
+            basic_map[canonical_baostock_symbol(row["code"])] = row
     sessions = progress.get("signal_sessions", [])
     membership_records: list[dict[str, Any]] = []
     status_failures: list[str] = []
@@ -668,10 +669,10 @@ def _seal_capture(
         codes: set[str] = set()
         daily_status: dict[str, str] = {}
         if response is not None and "code" in response.columns and not response.empty:
-            codes = set(response["code"].map(_canonical_baostock_symbol).astype(str))
+            codes = set(response["code"].map(canonical_baostock_symbol).astype(str))
             if "tradeStatus" in response.columns:
                 daily_status = {
-                    _canonical_baostock_symbol(row["code"]): str(row["tradeStatus"]).strip()
+                    canonical_baostock_symbol(row["code"]): str(row["tradeStatus"]).strip()
                     for _, row in response.iterrows()
                 }
         for symbol in FIXED_SYMBOLS:
@@ -762,8 +763,8 @@ def _seal_capture(
             bar_failures[symbol] = "RAW_OR_ADJUSTED_ADJUSTFLAG_MISMATCH"
             continue
         expected_code = symbol
-        raw_codes = set(raw["code"].map(_canonical_baostock_symbol).astype(str))
-        adjusted_codes = set(adjusted["code"].map(_canonical_baostock_symbol).astype(str))
+        raw_codes = set(raw["code"].map(canonical_baostock_symbol).astype(str))
+        adjusted_codes = set(adjusted["code"].map(canonical_baostock_symbol).astype(str))
         if raw_codes != {expected_code} or adjusted_codes != {expected_code}:
             bar_failures[symbol] = "RESPONSE_SECURITY_CODE_MISMATCH"
             continue
@@ -916,7 +917,7 @@ def _write_capture_failure_manifest(target: Path, progress: dict[str, Any], now:
         if not response.empty and "code" in response.columns:
             for code in response["code"]:
                 try:
-                    observed_codes.add(_canonical_baostock_symbol(code))
+                    observed_codes.add(canonical_baostock_symbol(code))
                 except (TypeError, ValueError):
                     continue
         response_verified = record.get("status") == "SUCCESS" and not (
@@ -1145,15 +1146,6 @@ def _listed_on(basic: pd.Series | None, day: str) -> Any:
     if pd.isna(ipo):
         return pd.NA
     return bool(target >= ipo and (pd.isna(out_date) or target <= out_date))
-
-
-def _canonical_baostock_symbol(value: object) -> str:
-    """规范 BaoStock 代码到项目 SH/SZ 格式。参数：value 为供应商代码。返回：规范代码；无法解析时由规范器拒绝。"""
-    raw = str(value).strip().upper()
-    match = re.fullmatch(r"(SH|SZ)\.(\d{6})", raw)
-    if match:
-        return f"{match.group(1)}{match.group(2)}"
-    return canonical_symbol(value)
 
 
 def _row_for_day(frame: pd.DataFrame, day: str) -> pd.Series | None:

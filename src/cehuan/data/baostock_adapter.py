@@ -29,6 +29,7 @@ import pandas as pd
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.data.canonical import BAR_COLUMNS, canonical_symbol, normalize_bar_frame, write_bars
 from cehuan.data.quality import check_data_quality
+from cehuan.data.symbols import canonical_baostock_symbol
 
 
 HISTORY_FIELDS = (
@@ -87,19 +88,6 @@ def _vendor_code(symbol: object) -> str:
     if len(canonical) != 8 or canonical[:2] not in {"SH", "SZ"}:
         raise ValueError(f"BaoStock 当前适配范围仅验证了沪深代码：{symbol}")
     return f"{canonical[:2].lower()}.{canonical[2:]}"
-
-
-def _canonical_vendor_symbol(value: object) -> str:
-    """将 BaoStock 的 ``sh.600519`` 形式规范为项目的 ``SH600519`` 代码。"""
-    raw = str(value).strip().upper()
-    if "." in raw:
-        left, right = raw.rsplit(".", 1)
-        exchanges = {"SH": "SH", "SS": "SH", "SZ": "SZ", "BJ": "BJ"}
-        if left in exchanges and right.isdigit() and len(right) == 6:
-            return f"{exchanges[left]}{right}"
-        if right in exchanges and left.isdigit() and len(left) == 6:
-            return f"{exchanges[right]}{left}"
-    return canonical_symbol(raw)
 
 
 class BaoStockError(RuntimeError):
@@ -682,7 +670,7 @@ def normalize_baostock_history(
     out = out.rename(columns={"date": "trade_date"})
     out["trade_date"] = pd.to_datetime(out["trade_date"], errors="coerce").dt.strftime("%Y-%m-%d")
     vendor_symbol = security.get("code", raw["code"].iloc[0] if not raw.empty else "")
-    out["symbol"] = _canonical_vendor_symbol(vendor_symbol)
+    out["symbol"] = canonical_baostock_symbol(vendor_symbol)
     name = security.get("code_name", pd.NA)
     out["name"] = None if pd.isna(name) else str(name)
 
@@ -763,7 +751,7 @@ def normalize_baostock_index(
         raise RuntimeError(f"BaoStock 指数日线返回字段变化，缺少：{', '.join(sorted(missing))}")
     out = raw.copy().rename(columns={"date": "trade_date"})
     out["trade_date"] = pd.to_datetime(out["trade_date"], errors="coerce").dt.strftime("%Y-%m-%d")
-    out["symbol"] = _canonical_vendor_symbol(security.get("code", out["code"].iloc[0]))
+    out["symbol"] = canonical_baostock_symbol(security.get("code", out["code"].iloc[0]))
     name = security.get("code_name", pd.NA)
     out["name"] = None if pd.isna(name) else str(name)
     for column in ("open", "high", "low", "close", "volume", "amount"):
@@ -1002,12 +990,12 @@ def _create_baostock_snapshot_chunk(
         )
         equity_basics = basics.loc[basics["type"].astype(str).eq("1")].copy()
         basic_by_symbol = {
-            _canonical_vendor_symbol(row["code"]): row
+            canonical_baostock_symbol(row["code"]): row
             for _, row in equity_basics.iterrows()
         }
         other_basics = basics.loc[~basics["type"].astype(str).eq("1")].copy()
         other_basic_by_symbol = {
-            _canonical_vendor_symbol(row["code"]): row
+            canonical_baostock_symbol(row["code"]): row
             for _, row in other_basics.iterrows()
         }
         missing_symbols = [symbol for symbol in normalized_symbols if symbol not in basic_by_symbol]

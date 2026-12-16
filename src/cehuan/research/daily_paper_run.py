@@ -22,6 +22,7 @@ from cehuan.data.baostock_adapter import (
 )
 from cehuan.data.canonical import canonical_symbol, normalize_bar_frame, write_bars
 from cehuan.data.security_identity import normalize_security_identity_events
+from cehuan.data.symbols import canonical_daily_capture_symbol
 from cehuan.research.daily_research_brief import run_daily_research_brief
 from cehuan.research.forward_ranking import create_paper_ranking_artifact
 from cehuan.research.lookback_pair import FIXED_SYMBOLS
@@ -53,13 +54,6 @@ def _iso(value: datetime) -> str:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("每日采集时间必须带时区")
     return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def _canonical_vendor_symbol(value: object) -> str:
-    """规范 BaoStock 风格代码或项目代码。参数：value 为供应商代码值。返回：项目 SH/SZ 代码；无法规范化时由 canonical_symbol 抛出异常。"""
-    raw = str(value).strip().upper()
-    match = re.fullmatch(r"(SH|SZ)\.(\d{6})", raw)
-    return f"{match.group(1)}{match.group(2)}" if match else canonical_symbol(value)
 
 
 def _vendor_code(symbol: str) -> str:
@@ -136,7 +130,7 @@ def _request_validation(request_id: str, frame: pd.DataFrame, symbols: tuple[str
         return "EMPTY_RESPONSE"
     if request_id.startswith("membership:"):
         try:
-            codes = frame["code"].map(_canonical_vendor_symbol)
+            codes = frame["code"].map(canonical_daily_capture_symbol)
         except (TypeError, ValueError):
             return "INVALID_SECURITY_CODE"
         if codes.duplicated().any():
@@ -147,7 +141,7 @@ def _request_validation(request_id: str, frame: pd.DataFrame, symbols: tuple[str
         if not frame["tradeStatus"].astype(str).str.strip().isin({"0", "1"}).all():
             return "UNKNOWN_TRADE_STATUS"
     if request_id.startswith("basic:"):
-        codes = frame["code"].map(_canonical_vendor_symbol)
+        codes = frame["code"].map(canonical_daily_capture_symbol)
         expected = request_id.split(":", 1)[1]
         if len(frame) != 1 or codes.tolist() != [expected] or str(frame.iloc[0]["type"]).strip() != "1":
             return "SECURITY_BASIC_MISMATCH_OR_NOT_EQUITY"
@@ -155,7 +149,7 @@ def _request_validation(request_id: str, frame: pd.DataFrame, symbols: tuple[str
         expected = request_id.split(":", 1)[1]
         if frame["date"].astype(str).duplicated().any():
             return "DUPLICATE_HISTORY_DATE"
-        if set(frame["code"].map(_canonical_vendor_symbol).astype(str)) != {expected}:
+        if set(frame["code"].map(canonical_daily_capture_symbol).astype(str)) != {expected}:
             return "HISTORY_SECURITY_MISMATCH"
         expected_flag = "3" if request_id.startswith("bars_raw:") else "1"
         if not frame["adjustflag"].astype(str).str.strip().eq(expected_flag).all():
@@ -685,7 +679,7 @@ def _build_daily_frames(
         if frame is None or req.get("status") != "SUCCESS":
             reasons.append(f"{day}: 固定池成员清单未完整验证；缺席代码状态保持 UNKNOWN")
             continue
-        code_map = {_canonical_vendor_symbol(row["code"]): row for _, row in frame.iterrows()}
+        code_map = {canonical_daily_capture_symbol(row["code"]): row for _, row in frame.iterrows()}
         memberships[day] = code_map
 
     bars: list[pd.DataFrame] = []

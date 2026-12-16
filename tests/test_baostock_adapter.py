@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from cehuan.data.baostock_adapter import (
     BaoStockError,
     BaoStockSession,
-    _canonical_vendor_symbol,
     _query_frame,
     _safe_baostock_send_msg,
     create_baostock_snapshot,
@@ -18,6 +17,7 @@ from cehuan.data.baostock_adapter import (
     normalize_baostock_history,
     normalize_baostock_index,
 )
+from cehuan.data.symbols import canonical_baostock_symbol
 
 
 def test_baostock_pagination_silent_stop_is_classified_as_transport_failure():
@@ -515,11 +515,11 @@ def test_baostock_resume_rejects_tampered_committed_chunk_before_fetching(tmp_pa
 
 def test_baostock_vendor_code_maps_to_canonical_symbol():
     """验证BaoStock供应商代码映射到规范化证券代码。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 无显式参数。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
-    assert _canonical_vendor_symbol("sh.600519") == "SH600519"
-    assert _canonical_vendor_symbol("sz.000001") == "SZ000001"
-    assert _canonical_vendor_symbol("sh.000300") == "SH000300"
-    assert _canonical_vendor_symbol("sh.512280") == "SH512280"
-    assert _canonical_vendor_symbol("sz.159579") == "SZ159579"
+    assert canonical_baostock_symbol("sh.600519") == "SH600519"
+    assert canonical_baostock_symbol("sz.000001") == "SZ000001"
+    assert canonical_baostock_symbol("sh.000300") == "SH000300"
+    assert canonical_baostock_symbol("sh.512280") == "SH512280"
+    assert canonical_baostock_symbol("sz.159579") == "SZ159579"
 
 
 def test_stock_basic_can_be_restricted_to_one_requested_symbol():

@@ -16,8 +16,8 @@ from typing import Any
 
 import pandas as pd
 
-from cehuan.data.baostock_adapter import _canonical_vendor_symbol
 from cehuan.data.canonical import parse_optional_bool
+from cehuan.data.symbols import canonical_baostock_symbol
 
 
 REQUIRED_COLUMNS = {
@@ -85,7 +85,7 @@ def import_historical_universe_csv(
         rows = frame.index[conflict].tolist()[:10]
         raise ValueError(f"存在非点时记录：source_record_date 必须等于 trade_date；行号 {rows}")
 
-    frame["symbol"] = frame["symbol"].map(_canonical_vendor_symbol)
+    frame["symbol"] = frame["symbol"].map(canonical_baostock_symbol)
     if frame["symbol"].astype(str).str.fullmatch(r"(?:SH|SZ|BJ)\d{6}").eq(False).any():
         raise ValueError("symbol 必须能规范化为 SH/SZ/BJ + 六位证券代码")
     key_columns = ["trade_date", "symbol"]

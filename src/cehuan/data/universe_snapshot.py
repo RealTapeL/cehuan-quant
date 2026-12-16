@@ -20,11 +20,11 @@ import pandas as pd
 
 from cehuan.data.baostock_adapter import (
     BaoStockSession,
-    _canonical_vendor_symbol,
     _parse_date,
     normalize_baostock_calendar,
 )
 from cehuan.data.canonical import BAR_COLUMNS, canonical_symbol, normalize_bar_frame, parse_optional_bool
+from cehuan.data.symbols import canonical_baostock_symbol
 from cehuan.data.security_identity import (
     audit_out_date_boundary_evidence,
     normalize_security_identity_events,
@@ -164,7 +164,7 @@ def _validate_daily_list_file(path: Path, day: str) -> dict[str, Any]:
         raise ValueError(f"日期 {day} 的原始证券列表字段不完整：{', '.join(sorted(missing))}")
     if frame.empty:
         raise ValueError(f"日期 {day} 的原始证券列表为空，不能标记为已验证")
-    symbols = frame["code"].map(_canonical_vendor_symbol)
+    symbols = frame["code"].map(canonical_baostock_symbol)
     if symbols.astype(str).str.strip().eq("").any():
         raise ValueError(f"日期 {day} 的原始证券列表含空代码")
     duplicate_symbols = symbols[symbols.duplicated(keep=False)].unique().tolist()
@@ -251,7 +251,7 @@ def _load_optional_bars(path: str | Path | None) -> tuple[set[tuple[str, str]], 
     keys: set[tuple[str, str]] = set()
     details: dict[tuple[str, str], dict[str, object]] = {}
     for _, row in frame.iterrows():
-        key = (str(row["trade_date"])[:10], _canonical_vendor_symbol(row["symbol"]))
+        key = (str(row["trade_date"])[:10], canonical_baostock_symbol(row["symbol"]))
         keys.add(key)
         details[key] = row.to_dict()
     return keys, details
@@ -409,7 +409,7 @@ def create_baostock_universe_snapshot(
     if not required_basic.issubset(basics.columns):
         raise RuntimeError("BaoStock query_stock_basic 返回字段变化")
     basic_rows: dict[str, pd.Series] = {
-        _canonical_vendor_symbol(row["code"]): row
+        canonical_baostock_symbol(row["code"]): row
         for _, row in basics.iterrows()
     }
 
@@ -530,7 +530,7 @@ def create_baostock_universe_snapshot(
     }
     for day in open_dates:
         raw = pd.read_csv(daily_dir / f"{day}.csv", dtype=str, keep_default_na=False)
-        raw_codes = set(raw["code"].map(_canonical_vendor_symbol))
+        raw_codes = set(raw["code"].map(canonical_baostock_symbol))
         daily_memberships: list[dict[str, object]] = []
         daily_reconciliation: list[dict[str, object]] = []
         type_counts: dict[str, int] = {}
@@ -544,7 +544,7 @@ def create_baostock_universe_snapshot(
         delisted_quoted_count = 0
         interval_conflict_count = 0
         for _, item in raw.iterrows():
-            code = _canonical_vendor_symbol(item["code"])
+            code = canonical_baostock_symbol(item["code"])
             basic = basic_rows.get(code)
             security_type = _as_text(basic.get("type")) if basic is not None else None
             type_key = security_type or "UNKNOWN"
@@ -757,7 +757,7 @@ def export_baostock_universe_symbol_union(
         required = {"trade_date", "symbol", "pool_status"}
         if not required.issubset(membership.columns):
             raise ValueError("封存的股票池字段不完整")
-        symbols = set(membership.loc[membership["pool_status"].eq("STOCK_MEMBER"), "symbol"].map(_canonical_vendor_symbol))
+        symbols = set(membership.loc[membership["pool_status"].eq("STOCK_MEMBER"), "symbol"].map(canonical_baostock_symbol))
         snapshot_id = str(manifest["snapshot_id"])
         date_start = str(manifest["date_range"]["start"])
         date_end = str(manifest["date_range"]["end"])
@@ -793,7 +793,7 @@ def export_baostock_universe_symbol_union(
         required_basic = {"code", "type"}
         if not required_basic.issubset(basics.columns):
             raise ValueError("partial 股票池基础资料字段不完整")
-        stock_codes = set(basics.loc[basics["type"].eq("1"), "code"].map(_canonical_vendor_symbol))
+        stock_codes = set(basics.loc[basics["type"].eq("1"), "code"].map(canonical_baostock_symbol))
         symbols: set[str] = set()
         member_rows = 0
         for day in open_dates:
@@ -803,7 +803,7 @@ def export_baostock_universe_symbol_union(
             if not expected or artifact["sha256"] != expected:
                 raise ValueError(f"日期 {day} 的股票池文件缺少有效哈希或文件已变化")
             raw = pd.read_csv(daily_path, dtype=str, keep_default_na=False)
-            daily_codes = set(raw["code"].map(_canonical_vendor_symbol))
+            daily_codes = set(raw["code"].map(canonical_baostock_symbol))
             symbols.update(daily_codes.intersection(stock_codes))
             member_rows += len(raw)
             daily_hashes[day] = artifact["sha256"]
