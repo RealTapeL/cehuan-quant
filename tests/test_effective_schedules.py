@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, is_dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 import hashlib
@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from cehuan.backtest.engine import run_backtest, _accounting_price_evidence_sha256
+from cehuan.backtest.cli_inputs import prepare_backtest_inputs
 from cehuan.backtest.engine import _require_code_change_open_eligibility
 from cehuan.backtest.checkpoint import backtest_checkpoint_from_dict, read_backtest_checkpoint
 from cehuan.backtest.event_scheduler import AccountingEventSchedule
@@ -1882,6 +1883,10 @@ def test_cli_scheduled_diagnostic_saves_bound_tables_and_ledger_outputs(tmp_path
         "--market-rules", str(rules_path), "--fees", str(fees_path),
         "--diagnostic", "--accounting-mode", "ledger_v2",
     ]
+    parsed_args = cli_main._parser().parse_args(args)
+    config = load_config(config_path)
+    prepared = prepare_backtest_inputs(parsed_args, config, tmp_path)
+    expected = run_backtest(prepared.bars, parsed_args.cash, config, **prepared.engine_kwargs)
     assert cli_main.main(args) == 0
     captured = capsys.readouterr()
     assert "ledger_v2" in captured.out
@@ -1892,6 +1897,25 @@ def test_cli_scheduled_diagnostic_saves_bound_tables_and_ledger_outputs(tmp_path
     assert (experiment_dir / "fee_schedule.csv").is_file()
     assert (experiment_dir / "accounting_journal.csv").is_file()
     assert (experiment_dir / "accounting_snapshot.json").is_file()
+    for result_key, artifact_name in (
+        ("candidate_pool", "candidate-pool-by-signal.csv"),
+        ("trades", "trades.csv"),
+        ("blocked_orders", "blocked_orders.csv"),
+        ("security_events", "security_events.csv"),
+        ("open_positions", "open_positions.csv"),
+        ("accounting_journal", "accounting_journal.csv"),
+    ):
+        assert (experiment_dir / artifact_name).read_bytes() == expected[result_key].to_csv(index=False).encode()
+    expected_snapshot = expected["accounting_snapshot"]
+    expected_snapshot = asdict(expected_snapshot) if is_dataclass(expected_snapshot) else expected_snapshot
+    actual_snapshot = json.loads((experiment_dir / "accounting_snapshot.json").read_text(encoding="utf-8"))
+    assert actual_snapshot == json.loads(json.dumps(expected_snapshot, default=str))
+    assert {
+        "metrics.json", "config.json", "experiment-manifest.json", "candidate-pool-by-signal.csv",
+        "trades.csv", "blocked_orders.csv", "security_events.csv", "open_positions.csv",
+        "equity_curve.csv", "accounting_journal.csv", "accounting_snapshot.json",
+        "market_rule_schedule.csv", "fee_schedule.csv",
+    }.issubset({path.name for path in experiment_dir.iterdir()})
 
     previous_snapshot = json.loads((experiment_dir / "accounting_snapshot.json").read_text(encoding="utf-8"))
     followup_data = _bars().copy()
