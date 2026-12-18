@@ -16,6 +16,7 @@ import pandas as pd
 
 from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.daily_research import register_daily_research_commands
+from cehuan.cli.lookback import register_lookback_commands
 from cehuan.cli.plan import register_plan_command
 from cehuan.cli.research import register_research_commands
 from cehuan.config import load_config
@@ -37,8 +38,6 @@ from cehuan.data.universe_import import import_historical_universe_csv
 from cehuan.data.unknown_types import audit_unknown_security_types
 from cehuan.research.qlib_bridge import qlib_momentum_signals, qlib_static_loader_check
 from cehuan.research.baseline_diagnostics import run_baseline_sensitivity
-from cehuan.research.lookback_pair import create_lookback_pair_ranking
-from cehuan.research.lookback_pair_capture import capture_lookback_pair_inputs
 from cehuan.research.baseline_readiness import (
     build_baseline_readiness,
     readiness_input_hashes,
@@ -207,41 +206,7 @@ def _parser() -> argparse.ArgumentParser:
 
     register_daily_research_commands(subs.add_parser)
 
-    lookback_pair = subs.add_parser(
-        "lookback-pair-rank",
-        help="按固定登记为 10 日与 20 日动量生成配对纸面排名；不计算收益或生成订单",
-    )
-    lookback_pair.add_argument("--data", required=True, help="同一来源的规范 bars.csv")
-    lookback_pair.add_argument("--calendar", required=True, help="覆盖信号日和完整 21 日信号窗口的交易日历")
-    lookback_pair.add_argument("--universe", required=True, help="逐日固定池成员 CSV，需覆盖 21 个信号窗口开市日")
-    lookback_pair.add_argument("--pool", required=True, help="登记冻结的 selected_pool.csv")
-    lookback_pair.add_argument("--capture-manifest", required=True, help="绑定本次所有输入散列的采集清单")
-    lookback_pair.add_argument(
-        "--registration-freeze",
-        default="data/private/experiments/lookback-10-vs-20-forward-20261217-v1/registration-freeze.json",
-    )
-    lookback_pair.add_argument("--identity-events", help="证券身份事件 CSV；默认读取冻结配置中的路径")
-    lookback_pair.add_argument("--config", default="configs/default.toml", help="必须与登记冻结配置哈希一致")
-    lookback_pair.add_argument("--signal-date", required=True, help="登记的固定信号日 YYYY-MM-DD")
-    lookback_pair.add_argument("--output-dir", required=True, help="必须为 data/private/ 下的新目录；已存在时拒绝覆盖")
-
-    lookback_capture = subs.add_parser(
-        "lookback-pair-capture",
-        help="按冻结登记采集 10 只固定证券的配对排名输入；严格限时、限次，不生成排名",
-    )
-    lookback_capture.add_argument("--signal-date", default="2026-12-17", help="只能是登记的固定信号日 2026-12-17")
-    lookback_capture.add_argument("--output-dir", required=True, help="data/private/ 下尚不存在的本次采集目录")
-    lookback_capture.add_argument(
-        "--registration-freeze",
-        default="data/private/experiments/lookback-10-vs-20-forward-20261217-v1/registration-freeze.json",
-    )
-    lookback_capture.add_argument("--config", default="configs/default.toml", help="必须与登记冻结配置哈希一致")
-    lookback_capture.add_argument(
-        "--pool", default="data/private/experiments/forward-small-20261106-akshare-v1/selected_pool.csv",
-        help="登记冻结的 10 只证券名单，不可替换或扩展",
-    )
-    lookback_capture.add_argument("--identity-events", help="身份事件 CSV；默认读取冻结配置中的路径")
-    lookback_capture.add_argument("--resume", action="store_true", help="在 15:20 或 15:35 对同一目录续跑失败请求")
+    register_lookback_commands(subs.add_parser)
 
     review = subs.add_parser("review", help="将成交 CSV 与计划对账")
     review.add_argument("--plan", required=True)
@@ -638,96 +603,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(quality, ensure_ascii=False, indent=2))
             return 0 if quality["healthy"] else 2
-
-        if args.command == "lookback-pair-rank":
-            def repo_path(value: str) -> Path:
-                """将 CLI 路径解析为绝对路径或仓库根目录下的路径。参数：value 为参数文本。返回：Path；相对路径保留既定仓库语义。"""
-                path = Path(value).expanduser()
-                return (path if path.is_absolute() else REPO_ROOT / path).resolve()
-
-            config_path = repo_path(args.config)
-            config = load_config(config_path)
-            identity_path = _configured_path(config, "security_identity_events_file", args.identity_events)
-            if identity_path is None:
-                raise ValueError("缺少证券身份事件输入路径")
-            output_path = repo_path(args.output_dir)
-            private_root = (REPO_ROOT / "data" / "private").resolve()
-            if private_root not in output_path.parents:
-                raise ValueError("lookback-pair-rank 的 output-dir 必须位于 data/private/ 下")
-            result = create_lookback_pair_ranking(
-                bars_path=repo_path(args.data),
-                config_path=config_path,
-                calendar_path=repo_path(args.calendar),
-                universe_path=repo_path(args.universe),
-                pool_path=repo_path(args.pool),
-                identity_events_path=identity_path,
-                registration_freeze_path=repo_path(args.registration_freeze),
-                capture_manifest_path=repo_path(args.capture_manifest),
-                signal_date=args.signal_date,
-                output_dir=output_path,
-                mode="FORWARD_PAPER",
-            )
-            manifest = result["manifest"]
-            print(json.dumps({
-                "experiment_id": manifest["experiment_id"],
-                "output_dir": result["output_dir"],
-                "status": manifest["status"],
-                "signal_date": manifest["signal_date"],
-                "classification": manifest["classification"],
-                "common_candidate_count": manifest.get("common_candidate_count"),
-                "top5": manifest.get("top5"),
-                "output_files": manifest.get("output_files"),
-                "blocking_reasons": manifest["blocking_reasons"],
-                "forward_outcomes_computed": manifest["forward_outcomes_computed"],
-                "orders_generated": manifest["orders_generated"],
-                "formal_baseline": manifest["formal_baseline"],
-            }, ensure_ascii=False, indent=2))
-            return 0 if manifest["status"] == "CAPTURED_FORWARD_RANKING_ONLY" else 2
-
-        if args.command == "lookback-pair-capture":
-            def capture_repo_path(value: str) -> Path:
-                """解析 lookback 采集命令的输入输出路径。参数：value 为 CLI 路径。返回：规范化绝对 Path；调用方再校验私有输出边界。"""
-                path = Path(value).expanduser()
-                return (path if path.is_absolute() else REPO_ROOT / path).resolve()
-
-            capture_config = capture_repo_path(args.config)
-            capture_settings = load_config(capture_config)
-            identity_path = _configured_path(
-                capture_settings, "security_identity_events_file", args.identity_events,
-            )
-            if identity_path is None:
-                raise ValueError("缺少证券身份事件输入路径")
-            output_path = capture_repo_path(args.output_dir)
-            private_root = (REPO_ROOT / "data" / "private").resolve()
-            if private_root not in output_path.parents:
-                raise ValueError("lookback-pair-capture 的 output-dir 必须位于 data/private/ 下")
-            result = capture_lookback_pair_inputs(
-                output_dir=output_path,
-                registration_freeze_path=capture_repo_path(args.registration_freeze),
-                config_path=capture_config,
-                pool_path=capture_repo_path(args.pool),
-                identity_events_path=identity_path,
-                signal_date=args.signal_date,
-                resume=args.resume,
-            )
-            manifest = result["manifest"]
-            print(json.dumps({
-                "experiment_id": manifest["experiment_id"],
-                "output_dir": result["output_dir"],
-                "signal_date": manifest["signal_date"],
-                "status": manifest["status"],
-                "last_stage": manifest.get("last_stage"),
-                "request_states": {
-                    key: {"status": value.get("status"), "attempts": len(value.get("attempts", []))}
-                    for key, value in manifest.get("requests", {}).items()
-                },
-                "calendar_outcome_horizon_status": manifest.get("calendar_outcome_horizon_status"),
-                "blocking_reasons": manifest.get("blocking_reasons", []),
-                "rankings_generated": manifest.get("rankings_generated", False),
-                "orders_generated": manifest.get("orders_generated", False),
-                "formal_baseline": manifest.get("formal_baseline", "NOT_READY"),
-            }, ensure_ascii=False, indent=2))
-            return 0 if manifest["status"] == "CAPTURED_INPUTS_READY" else 2
 
         if args.command == "review":
             def input_path(value: str) -> Path:
