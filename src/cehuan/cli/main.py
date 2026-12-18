@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shlex
 import sys
 from pathlib import Path
 
@@ -11,6 +10,7 @@ import pandas as pd
 
 from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.baseline import register_baseline_commands
+from cehuan.cli.baostock_capture import register_baostock_capture_commands
 from cehuan.cli.daily_research import register_daily_research_commands
 from cehuan.cli.lookback import register_lookback_commands
 from cehuan.cli.market_data import register_market_data_commands
@@ -18,15 +18,12 @@ from cehuan.cli.plan import register_plan_command
 from cehuan.cli.research import register_research_commands
 from cehuan.cli.review import register_review_commands
 from cehuan.config import load_config
-from cehuan.data.baostock_adapter import BaoStockSession, create_baostock_snapshot
 from cehuan.data.canonical import read_bars
 from cehuan.data.corporate_actions import DEFAULT_CORPORATE_ACTIONS
 from cehuan.data.security_identity import read_security_identity_events, sha256_file
 from cehuan.data.universe_snapshot import (
     audit_baostock_universe_prices,
-    create_baostock_universe_snapshot,
     export_baostock_universe_symbol_union,
-    record_baostock_universe_failure,
 )
 from cehuan.data.universe_import import import_historical_universe_csv
 from cehuan.data.unknown_types import audit_unknown_security_types
@@ -52,40 +49,7 @@ def _parser() -> argparse.ArgumentParser:
 
     register_market_data_commands(subs.add_parser)
 
-    snapshot = subs.add_parser("snapshot", help="获取带原始响应和哈希清单的 BaoStock 私有数据快照")
-    symbol_source = snapshot.add_mutually_exclusive_group(required=True)
-    symbol_source.add_argument("--symbols", help="逗号分隔的沪深代码，例如 SH600519,SZ000001")
-    symbol_source.add_argument("--symbols-file", help="含 symbol 列的 CSV；适用于从历史股票池生成的大任务")
-    snapshot.add_argument("--start", required=True, help="YYYYMMDD 或 YYYY-MM-DD")
-    snapshot.add_argument("--end", required=True, help="YYYYMMDD 或 YYYY-MM-DD")
-    snapshot.add_argument("--snapshot-id", help="可选的快照版本名；已存在时拒绝覆盖")
-    snapshot.add_argument("--benchmark-symbol", default="SH000300", help="指数基准代码；独立保存，不进入股票池")
-    snapshot.add_argument("--batch-size", type=int, default=30, help="每批证券数，1–30；大任务可续跑")
-    snapshot.add_argument("--max-batches", type=int, help="本次最多执行的批次数，便于分段下载")
-    snapshot.add_argument("--resume", action="store_true", help="续跑同一 snapshot-id 的未完成批次")
-    snapshot.add_argument("--output", default="data/private/snapshots", help="私有快照根目录")
-    snapshot.add_argument("--socket-timeout-seconds", type=float, default=20.0)
-    snapshot.add_argument("--request-interval-seconds", type=float, default=1.0, help="BaoStock 单连接最小请求间隔")
-    snapshot.add_argument("--max-retries", type=int, default=1, help="仅对连接错误执行的有限重试次数")
-    snapshot.add_argument("--retry-base-seconds", type=float, default=2.0, help="指数退避初始等待秒数")
-    snapshot.add_argument("--daily-request-budget", type=int, default=49000, help="低于 BaoStock 官方 50,000 次日限额的本地停止阈值")
-
-    universe_snapshot = subs.add_parser(
-        "universe-snapshot", help="按历史交易日抓取 BaoStock 证券列表，保存股票池、排除项和差异；可分批续跑",
-    )
-    universe_snapshot.add_argument("--start", required=True, help="YYYYMMDD 或 YYYY-MM-DD")
-    universe_snapshot.add_argument("--end", required=True, help="YYYYMMDD 或 YYYY-MM-DD")
-    universe_snapshot.add_argument("--snapshot-id", required=True, help="用于续跑的固定任务名")
-    universe_snapshot.add_argument("--batch-size", type=int, help="本次最多抓取的交易日数量；省略时完成全部剩余日期")
-    universe_snapshot.add_argument("--resume", action="store_true", help="从 data/private 中的 partial 任务续跑")
-    universe_snapshot.add_argument("--defer-finalize", action="store_true", help="完成逐日列表后仍保留 partial，等待附加行情进行 ST/覆盖核对")
-    universe_snapshot.add_argument("--bars", help="可选的规范 bars.csv，用于核对行情覆盖与退市样本覆盖")
-    universe_snapshot.add_argument("--output", default="data/private/universes", help="私有股票池快照根目录")
-    universe_snapshot.add_argument("--socket-timeout-seconds", type=float, default=20.0)
-    universe_snapshot.add_argument("--request-interval-seconds", type=float, default=1.0, help="BaoStock 单连接最小请求间隔")
-    universe_snapshot.add_argument("--max-retries", type=int, default=1, help="仅对连接错误执行的有限重试次数")
-    universe_snapshot.add_argument("--retry-base-seconds", type=float, default=2.0, help="指数退避初始等待秒数")
-    universe_snapshot.add_argument("--daily-request-budget", type=int, default=49000, help="低于 BaoStock 官方 50,000 次日限额的本地停止阈值")
+    register_baostock_capture_commands(subs.add_parser)
 
     universe_import = subs.add_parser(
         "universe-import", help="导入带逐日来源日期的外部历史股票池 CSV，不使用当前名单回填历史",
@@ -146,134 +110,6 @@ def main(argv: list[str] | None = None) -> int:
         handler = getattr(args, "command_handler", None)
         if handler is not None:
             return handler(args, REPO_ROOT)
-
-        if args.command == "snapshot":
-            if args.symbols:
-                symbols = [symbol.strip() for symbol in args.symbols.split(",") if symbol.strip()]
-            else:
-                symbol_file = Path(args.symbols_file)
-                if not symbol_file.is_absolute():
-                    symbol_file = REPO_ROOT / symbol_file
-                frame = pd.read_csv(symbol_file, dtype=str)
-                if "symbol" not in frame.columns:
-                    raise ValueError("--symbols-file CSV 必须包含 symbol 列")
-                symbols = frame["symbol"].dropna().astype(str).tolist()
-            output = Path(args.output)
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            with BaoStockSession(
-                socket_timeout_seconds=args.socket_timeout_seconds,
-                minimum_interval_seconds=args.request_interval_seconds,
-                max_retries=args.max_retries,
-                retry_base_seconds=args.retry_base_seconds,
-                daily_request_budget=args.daily_request_budget,
-                lock_path=REPO_ROOT / "data" / "private" / ".baostock-session.lock",
-            ) as session:
-                result = create_baostock_snapshot(
-                    session,
-                    symbols=symbols,
-                    start_date=args.start,
-                    end_date=args.end,
-                    root=output,
-                    snapshot_id=args.snapshot_id,
-                    benchmark_symbol=args.benchmark_symbol,
-                    batch_size=args.batch_size,
-                    max_batches=args.max_batches,
-                    resume=args.resume,
-                )
-            if result.get("state") == "partial":
-                if args.symbols_file:
-                    source_args = f"--symbols-file {shlex.quote(args.symbols_file)}"
-                else:
-                    source_args = f"--symbols {shlex.quote(args.symbols)}"
-                result["resume_command"] = (
-                    "uv run --extra baostock cehuan snapshot "
-                    f"{source_args} --start {shlex.quote(args.start)} --end {shlex.quote(args.end)} "
-                    f"--snapshot-id {shlex.quote(result['snapshot_id'])} --batch-size {args.batch_size} "
-                    f"--benchmark-symbol {shlex.quote(args.benchmark_symbol)} --resume "
-                    f"--output {shlex.quote(args.output)}"
-                )
-                summary = result
-            else:
-                summary = {
-                    "snapshot_path": result["snapshot_path"],
-                    "snapshot_id": result["snapshot_id"],
-                    "date_range": result["date_range"],
-                    "universe": result["universe"],
-                    "benchmark": result["benchmark"],
-                    "coverage": result["coverage"],
-                    "normalized_bars_sha256": result["normalized_bars_sha256"],
-                    "manifest": str(Path(result["snapshot_path"]) / "manifest.json"),
-                }
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            return 0
-
-        if args.command == "universe-snapshot":
-            output = Path(args.output)
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            bars = Path(args.bars) if args.bars else None
-            if bars is not None and not bars.is_absolute():
-                bars = REPO_ROOT / bars
-            session = BaoStockSession(
-                socket_timeout_seconds=args.socket_timeout_seconds,
-                minimum_interval_seconds=args.request_interval_seconds,
-                max_retries=args.max_retries,
-                retry_base_seconds=args.retry_base_seconds,
-                daily_request_budget=args.daily_request_budget,
-                lock_path=REPO_ROOT / "data" / "private" / ".baostock-session.lock",
-            )
-
-            def report_universe_progress(item: dict[str, object]) -> None:
-                """输出节流后的股票池快照进度事件。参数：item 为已处理日期、总日期数等程序状态。返回：None；首日、每 25 日及末日向 stdout 写 JSON，不改变采集状态。"""
-                completed_dates = int(item["completed_dates"])
-                total_dates = int(item["total_dates"])
-                if completed_dates == 1 or completed_dates % 25 == 0 or completed_dates == total_dates:
-                    print(json.dumps({"event": "universe_checkpoint", **item}, ensure_ascii=False), flush=True)
-
-            try:
-                with session:
-                    result = create_baostock_universe_snapshot(
-                        session,
-                        start_date=args.start,
-                        end_date=args.end,
-                        root=output,
-                        snapshot_id=args.snapshot_id,
-                        batch_size=args.batch_size,
-                        resume=args.resume,
-                        bars_path=bars,
-                        defer_finalize=args.defer_finalize,
-                        progress_callback=report_universe_progress,
-                    )
-            except KeyboardInterrupt:
-                interrupted = RuntimeError("BaoStock 采集被操作员中断；最近已验证日期和请求日志已保留")
-                interrupted.category = "operator_interrupted"
-                record_baostock_universe_failure(
-                    output, args.snapshot_id, args.start, args.end, session, interrupted,
-                )
-                print(str(interrupted), file=sys.stderr)
-                return 130
-            except Exception as exc:
-                if getattr(exc, "category", None) != "local_concurrency_stop":
-                    record_baostock_universe_failure(
-                        output, args.snapshot_id, args.start, args.end, session, exc,
-                    )
-                raise
-            if result.get("state") == "partial":
-                resume_command = (
-                    "uv run --extra baostock cehuan universe-snapshot "
-                    f"--start {shlex.quote(args.start)} --end {shlex.quote(args.end)} "
-                    f"--snapshot-id {shlex.quote(args.snapshot_id)} --resume --output {shlex.quote(args.output)} "
-                    f"--socket-timeout-seconds {args.socket_timeout_seconds} "
-                    f"--request-interval-seconds {args.request_interval_seconds} "
-                    f"--max-retries {args.max_retries} --retry-base-seconds {args.retry_base_seconds} "
-                    f"--daily-request-budget {args.daily_request_budget}"
-                )
-                if args.bars:
-                    resume_command += f" --bars {shlex.quote(args.bars)}"
-                result["resume_command"] = resume_command
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
 
         if args.command == "universe-import":
             source = Path(args.input)
