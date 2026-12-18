@@ -54,6 +54,7 @@ from cehuan.backtest.execution_rules import (
     price_limit_block,
 )
 from cehuan.backtest.day_accounting import DailyAccountingContext, DailyAccountingEventProcessor
+from cehuan.backtest.target_generation import build_ranked_target_update
 from cehuan.backtest.event_scheduler import AccountingEventSchedule, SupportedAccountingEvent
 from cehuan.config import load_config
 from cehuan.data.canonical import BAR_COLUMNS, normalize_bar_frame, read_bars
@@ -73,13 +74,11 @@ from cehuan.research.baseline_readiness import (
     require_baseline_ready,
     require_report_matches_recomputed,
 )
-from cehuan.research.hypothesis_prototypes import filter_h1_candidate_pool
 from cehuan.research.trust_labels import build_research_trust_labels
 from cehuan.signals.strategy import (
     add_momentum,
     add_momentum_from_signal_prices,
     order_constraints,
-    rank_precomputed_day,
     round_order_quantity,
     status_is_buy_eligible,
     status_is_sell_eligible,
@@ -1302,63 +1301,23 @@ def run_backtest(
             and (global_index - lookback) % rebalance_sessions == 0
             and (index + 1 < len(dates) or create_final_pending_signal)
         ):
-            ranked = rank_precomputed_day(day, strategy, market, require_order_rules=use_effective_schedules)
             execution_session = next_open_session_by_date.get(day_date)
             if execution_session is None and index + 1 < len(dates):
                 execution_session = pd.Timestamp(dates[index + 1]).date()
-            effective_ranked = ranked
-            h1_audit = pd.DataFrame()
-            if h1_suspension_filter:
-                assert normalized_h1_calendar is not None
-                effective_ranked, h1_audit = filter_h1_candidate_pool(
-                    ranked,
-                    data,
-                    normalized_h1_calendar,
-                    signal_date=day_date,
-                    lookback_sessions=lookback,
-                )
-                h1_audit["signal_date"] = day_date
-                h1_audit["execution_date"] = execution_session.isoformat() if execution_session else ""
-                h1_candidate_audit_rows.extend(h1_audit.to_dict(orient="records"))
-            baseline_rank_by_symbol = {
-                str(row.symbol): int(row.rank) for row in ranked.itertuples(index=False)
-            }
-            audit_by_symbol = (
-                h1_audit.set_index("symbol").to_dict(orient="index") if not h1_audit.empty else {}
+            target_update = build_ranked_target_update(
+                day,
+                data,
+                strategy,
+                market,
+                signal_date=day_date,
+                execution_date=execution_session.isoformat() if execution_session else None,
+                h1_suspension_filter=h1_suspension_filter,
+                h1_calendar=normalized_h1_calendar,
+                require_order_rules=use_effective_schedules,
             )
-            effective_rank_by_symbol = {
-                str(row.symbol): int(row.h1_rank) for row in effective_ranked.itertuples(index=False)
-            } if h1_suspension_filter else baseline_rank_by_symbol
-            for candidate_row in ranked.itertuples(index=False):
-                symbol = str(getattr(candidate_row, "symbol"))
-                baseline_rank = int(getattr(candidate_row, "rank"))
-                effective_rank = effective_rank_by_symbol.get(symbol)
-                h1_row = audit_by_symbol.get(symbol, {})
-                candidate_pool_rows.append({
-                    "signal_date": day_date,
-                    "execution_date": execution_session.isoformat() if execution_session else "",
-                    "symbol": symbol,
-                    "momentum": float(getattr(candidate_row, "momentum")),
-                    "rank": baseline_rank,
-                    "baseline_rank": baseline_rank,
-                    "h1_rank": effective_rank if h1_suspension_filter else pd.NA,
-                    "effective_rank": effective_rank if effective_rank is not None else pd.NA,
-                    "selected_target": effective_rank is not None and effective_rank <= int(strategy["max_positions"]),
-                    "h1_status": str(h1_row.get("h1_status", "NOT_APPLIED")),
-                    "h1_reasons": str(h1_row.get("h1_reasons", "")),
-                    "is_listed": getattr(candidate_row, "is_listed", pd.NA),
-                    "is_suspended": getattr(candidate_row, "is_suspended", pd.NA),
-                    "is_st": getattr(candidate_row, "is_st", pd.NA),
-                })
-            selected = effective_ranked.head(int(strategy["max_positions"]))
-            if not selected.empty:
-                target_weight = min(
-                    float(strategy["max_position_weight"]),
-                    float(strategy["max_total_exposure"]) / len(selected),
-                )
-                pending_targets = {str(row["symbol"]): target_weight for _, row in selected.iterrows()}
-            else:
-                pending_targets = {}
+            candidate_pool_rows.extend(target_update.candidate_rows)
+            h1_candidate_audit_rows.extend(target_update.h1_audit_rows)
+            pending_targets = target_update.target_weights
 
     curve = pd.DataFrame(equity_rows)
     curve["return"] = curve["equity_cny"].pct_change().fillna(0.0)
