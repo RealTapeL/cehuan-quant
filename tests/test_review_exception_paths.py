@@ -27,6 +27,7 @@ from cehuan.review.reconcile import (
 
 NOW = datetime(2026, 11, 3, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
 CLI_MODULE = importlib.import_module("cehuan.cli.main")
+REVIEW_CLI_MODULE = importlib.import_module("cehuan.cli.review")
 REGISTRY_MODULE = importlib.import_module("cehuan.review.import_registry")
 
 
@@ -256,7 +257,7 @@ def test_review_cli_write_failure_does_not_register_and_retry_succeeds(tmp_path,
     plan_path, fills_path = _write_review_inputs(tmp_path)
     registry = tmp_path / "fill-imports.json"
     output = tmp_path / "review-output"
-    original_write_json = CLI_MODULE._write_json
+    original_write_json = REVIEW_CLI_MODULE._write_json
 
     def fail_manifest_write(value, path):
         """实现测试替身test_review_cli_write_failure_does_not_register_and_retry_succeeds的失败清单写入行为；用于控制被测代码与断言，不访问真实服务。 参数：`value`：值场景输入；`path`：路径场景输入。 返回值供调用处构造夹具或断言复用。"""
@@ -264,7 +265,7 @@ def test_review_cli_write_failure_does_not_register_and_retry_succeeds(tmp_path,
             raise OSError("injected manifest write failure")
         return original_write_json(value, path)
 
-    monkeypatch.setattr(CLI_MODULE, "_write_json", fail_manifest_write)
+    monkeypatch.setattr(REVIEW_CLI_MODULE, "_write_json", fail_manifest_write)
     failed = cli_main([
         "review", "--plan", str(plan_path), "--fills", str(fills_path),
         "--import-registry", str(registry), "--output-dir", str(output),
@@ -276,7 +277,7 @@ def test_review_cli_write_failure_does_not_register_and_retry_succeeds(tmp_path,
     assert not output.exists()
     assert not list(tmp_path.glob(".review-output.staging-*"))
 
-    monkeypatch.setattr(CLI_MODULE, "_write_json", original_write_json)
+    monkeypatch.setattr(REVIEW_CLI_MODULE, "_write_json", original_write_json)
     retried = cli_main([
         "review", "--plan", str(plan_path), "--fills", str(fills_path),
         "--import-registry", str(registry), "--output-dir", str(output),
@@ -362,7 +363,7 @@ def test_review_cli_recovers_after_process_exit_around_registry_commit(
     plan_path, fills_path = _write_review_inputs(tmp_path)
     registry = tmp_path / "fill-imports.json"
     output = tmp_path / "review-output"
-    original_register = CLI_MODULE.register_fill_import
+    original_register = REVIEW_CLI_MODULE.register_fill_import
 
     def crash_at_commit(*args, **kwargs):
         """实现测试替身test_review_cli_recovers_after_process_exit_around_registry_commit的崩溃于提交行为；用于控制被测代码与断言，不访问真实服务。 参数：`*args`：参数场景输入；`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回值供调用处构造夹具或断言复用。"""
@@ -370,7 +371,7 @@ def test_review_cli_recovers_after_process_exit_around_registry_commit(
             original_register(*args, **kwargs)
         raise SystemExit("injected process exit at commit boundary")
 
-    monkeypatch.setattr(CLI_MODULE, "register_fill_import", crash_at_commit)
+    monkeypatch.setattr(REVIEW_CLI_MODULE, "register_fill_import", crash_at_commit)
     argv = [
         "review", "--plan", str(plan_path), "--fills", str(fills_path),
         "--import-registry", str(registry), "--output-dir", str(output),
@@ -382,7 +383,7 @@ def test_review_cli_recovers_after_process_exit_around_registry_commit(
     records_before_retry = json.loads(registry.read_text(encoding="utf-8"))["imports"] if registry.exists() else []
     assert len(records_before_retry) == int(crash_after_registry_commit)
 
-    monkeypatch.setattr(CLI_MODULE, "register_fill_import", original_register)
+    monkeypatch.setattr(REVIEW_CLI_MODULE, "register_fill_import", original_register)
     resumed = cli_main(argv)
     capsys.readouterr()
 
