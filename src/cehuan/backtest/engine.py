@@ -35,6 +35,7 @@ from cehuan.accounting import (
     TradeFill,
 )
 from cehuan.backtest.checkpoint import BacktestCheckpoint, CheckpointPrice, SignalHistoryBar
+from cehuan.backtest.benchmark import build_benchmark_curves
 from cehuan.backtest.input_hashes import (
     accounting_events_digest,
     chain_data_window_digest,
@@ -81,7 +82,6 @@ from cehuan.signals.strategy import (
     add_momentum_from_signal_prices,
     order_constraints,
     round_order_quantity,
-    status_is_buy_eligible,
     status_is_sell_eligible,
 )
 from cehuan.data.adjustment import select_signal_prices, signal_price_sources
@@ -1108,82 +1108,21 @@ def run_backtest(
             float(curve.loc[curve.index[0], "equity_cny"])
             / float(backtest_checkpoint.previous_equity_cny) - 1.0
         )
-    data["raw_close_return"] = data["close"].div(data["previous_close"]).sub(1.0)
     benchmark_symbol = str(config.get("benchmark", {}).get("symbol", ""))
-    benchmark_data: pd.DataFrame | None = None
-    if benchmark_frame is not None:
-        benchmark_data = normalize_bar_frame(benchmark_frame)
-        benchmark_quality = check_data_quality(
-            benchmark_data,
-            large_change_warning=float(config.get("data", {}).get("large_daily_price_change_warning", 0.50)),
-        )
-        if not benchmark_quality["healthy"]:
-            raise ValueError("基准数据质量检查未通过：" + "；".join(benchmark_quality["errors"]))
-        benchmark_rows = benchmark_data.loc[benchmark_data["symbol"] == benchmark_symbol]
-        if benchmark_rows.empty:
-            raise ValueError(f"独立基准数据不包含配置标的 {benchmark_symbol}")
-        benchmark_rows = benchmark_rows.sort_values("trade_date").copy()
-        benchmark_method = f"configured_index_close_return:{benchmark_symbol}"
-    else:
-        benchmark_rows = data.loc[data["symbol"] == benchmark_symbol] if benchmark_symbol else pd.DataFrame()
-    if benchmark_frame is None and not benchmark_rows.empty:
-        benchmark_rows = benchmark_rows.sort_values("trade_date").copy()
-        benchmark_method = f"configured_index_close_return:{benchmark_symbol}"
-    elif benchmark_frame is None:
-        allowed = data.apply(lambda row: status_is_buy_eligible(row, market, require_order_rules=False)[0], axis=1)
-        data["peer_return_eligible"] = allowed & data["raw_close_return"].notna()
-        peer_returns = data.loc[data["peer_return_eligible"]].assign(
-            trade_date_key=lambda table: pd.to_datetime(table["trade_date"]).dt.strftime("%Y-%m-%d")
-        ).groupby("trade_date_key")["raw_close_return"].mean()
-        benchmark_method = "equal-weight daily returns of status-known eligible input symbols; not an index benchmark"
-    if benchmark_method.startswith("configured_index_close_return:"):
-        benchmark_rows["trade_date_key"] = pd.to_datetime(benchmark_rows["trade_date"]).dt.strftime("%Y-%m-%d")
-        benchmark_close = benchmark_rows.set_index("trade_date_key")["close"]
-        evaluation_dates = curve["trade_date"].astype(str).tolist()
-        missing_benchmark_dates = sorted(set(evaluation_dates) - set(benchmark_close.index.astype(str)))
-        if missing_benchmark_dates:
-            raise ValueError(
-                "基准数据缺少评价区间交易日：" + ", ".join(missing_benchmark_dates)
-            )
-        aligned_close = benchmark_close.reindex(evaluation_dates)
-        invalid_closes = aligned_close.isna() | ~np.isfinite(aligned_close.astype(float)) | aligned_close.astype(float).le(0)
-        if invalid_closes.any():
-            invalid_dates = curve.loc[invalid_closes.to_numpy(), "trade_date"].astype(str).tolist()
-            raise ValueError("基准数据评价区间收盘价无效：" + ", ".join(invalid_dates))
-        peer_curve = aligned_close.astype(float).pct_change(fill_method=None).fillna(0.0).reset_index(drop=True)
-        if backtest_checkpoint is not None:
-            if backtest_checkpoint.benchmark_symbol != benchmark_symbol:
-                raise ValueError("checkpoint 基准标的与本次运行配置不同")
-            if backtest_checkpoint.benchmark_previous_close_cny is None:
-                raise ValueError("checkpoint 缺少上一窗口基准收盘价，无法衔接基准日收益")
-            peer_curve.iloc[0] = (
-                float(aligned_close.iloc[0]) / float(backtest_checkpoint.benchmark_previous_close_cny) - 1.0
-            )
-    else:
-        benchmark_values = peer_returns
-        peer_curve = pd.Series(
-            [float(benchmark_values.get(day, 0.0)) for day in curve["trade_date"]],
-            index=curve.index,
-            dtype=float,
-        )
-    benchmark_base_equity = (
-        float(backtest_checkpoint.previous_equity_cny)
-        if backtest_checkpoint is not None else float(curve["equity_cny"].iloc[0])
+    benchmark_curves = build_benchmark_curves(
+        curve=curve,
+        data=data,
+        config=config,
+        market=market,
+        checkpoint=backtest_checkpoint,
+        benchmark_frame=benchmark_frame,
     )
-    benchmark_values = pd.Series(
-        benchmark_base_equity * (1.0 + peer_curve.fillna(0.0)).cumprod().to_numpy()
-    )
-    benchmark = (
-        pd.concat([pd.Series([benchmark_base_equity]), benchmark_values], ignore_index=True)
-        if backtest_checkpoint is not None else benchmark_values
-    )
-    equity_series = (
-        pd.concat(
-            [pd.Series([float(backtest_checkpoint.previous_equity_cny)]), curve["equity_cny"]],
-            ignore_index=True,
-        )
-        if backtest_checkpoint is not None else curve["equity_cny"]
-    )
+    benchmark_data = benchmark_curves.data
+    benchmark_rows = benchmark_curves.rows
+    benchmark_method = benchmark_curves.method
+    benchmark = benchmark_curves.values
+    benchmark_base_equity = benchmark_curves.base_equity_cny
+    equity_series = benchmark_curves.equity_values
 
     data_digest = source_data_sha256 or hashlib.sha256(
         pd.util.hash_pandas_object(data[BAR_COLUMNS], index=False).values.tobytes()
