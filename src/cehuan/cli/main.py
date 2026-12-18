@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -13,13 +12,10 @@ from cehuan.cli.daily_research import register_daily_research_commands
 from cehuan.cli.lookback import register_lookback_commands
 from cehuan.cli.market_data import register_market_data_commands
 from cehuan.cli.plan import register_plan_command
+from cehuan.cli.qlib import register_qlib_commands
 from cehuan.cli.research import register_research_commands
 from cehuan.cli.review import register_review_commands
 from cehuan.cli.universe import register_universe_commands
-from cehuan.data.canonical import read_bars
-from cehuan.data.corporate_actions import DEFAULT_CORPORATE_ACTIONS
-from cehuan.config import load_config
-from cehuan.research.qlib_bridge import qlib_momentum_signals, qlib_static_loader_check
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -50,15 +46,7 @@ def _parser() -> argparse.ArgumentParser:
 
     register_review_commands(subs.add_parser)
 
-    qlib = subs.add_parser("qlib-check", help="将规范数据交给 Qlib StaticDataLoader 读取")
-    qlib.add_argument("--data", required=True)
-    qlib.add_argument("--output", default="data/processed/qlib_snapshot.parquet")
-
-    qlib_signals = subs.add_parser("qlib-signals", help="从 Qlib 静态数据计算动量研究特征")
-    qlib_signals.add_argument("--data", required=True)
-    qlib_signals.add_argument("--lookback", type=int)
-    qlib_signals.add_argument("--data-output", default="data/processed/qlib_snapshot.parquet")
-    qlib_signals.add_argument("--output", default="outputs/qlib_signals.csv")
+    register_qlib_commands(subs.add_parser)
 
     return parser
 
@@ -70,22 +58,6 @@ def main(argv: list[str] | None = None) -> int:
         handler = getattr(args, "command_handler", None)
         if handler is not None:
             return handler(args, REPO_ROOT)
-
-        if args.command == "qlib-check":
-            result = qlib_static_loader_check(read_bars(args.data), REPO_ROOT / args.output)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-
-        if args.command == "qlib-signals":
-            config = load_config()
-            result = qlib_momentum_signals(
-                read_bars(args.data),
-                REPO_ROOT / args.data_output,
-                REPO_ROOT / args.output,
-                int(args.lookback or config["strategy"]["lookback_sessions"]),
-            )
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
 
     except Exception as exc:
         print(f"错误：{exc}", file=sys.stderr)
