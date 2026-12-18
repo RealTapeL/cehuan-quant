@@ -111,6 +111,9 @@ def create_lookback_pair_ranking(
             raise _BlockedInput("必需输入文件缺失：" + ", ".join(missing_files))
 
         freeze = _read_registration_freeze(paths["registration_freeze"])
+        manifest["experiment_id"] = freeze["experiment_id"]
+        if freeze["signal_observation"]["fixed_signal_date"] != signal_day.isoformat():
+            raise _BlockedInput("请求日期与登记冻结日期不匹配")
         _validate_frozen_sources(freeze, paths, input_hashes)
         manifest["registration_freeze_sha256"] = input_hashes["registration_freeze"]
         manifest["code_commit"] = _git_revision()
@@ -133,7 +136,7 @@ def create_lookback_pair_ranking(
         capture = _read_json(paths["capture_manifest"])
         capture_checks = _validate_capture_manifest(
             capture, signal_day=signal_day, paths=paths, hashes=input_hashes,
-            mode=mode, now=started,
+            experiment_id=freeze["experiment_id"], mode=mode, now=started,
         )
         manifest["capture_checks"] = capture_checks
         manifest["provider"] = capture.get("provider")
@@ -313,10 +316,17 @@ def _read_registration_freeze(path: Path) -> dict[str, Any]:
     expected = seal.read_text(encoding="ascii").split()[0].lower()
     if not _valid_sha256(expected) or expected != _sha(path):
         raise _BlockedInput("登记冻结文件 SHA-256 封条不匹配")
-    if freeze.get("experiment_id") != EXPERIMENT_ID:
-        raise _BlockedInput("登记文件 experiment_id 与本入口不匹配")
-    if freeze.get("signal_observation", {}).get("fixed_signal_date") != "2026-12-17":
-        raise _BlockedInput("登记文件未冻结 2026-12-17 为本实验信号日")
+    signal_date = freeze.get("signal_observation", {}).get("fixed_signal_date")
+    if not isinstance(signal_date, str):
+        raise _BlockedInput("登记文件缺少固定 signal date")
+    try:
+        signal_day = date.fromisoformat(signal_date)
+    except ValueError as exc:
+        raise _BlockedInput("登记文件 signal date 格式无效") from exc
+    if signal_day.isoformat() != signal_date:
+        raise _BlockedInput("登记文件 signal date 必须使用 YYYY-MM-DD")
+    if freeze.get("experiment_id") != f"lookback-10-vs-20-forward-{signal_day:%Y%m%d}-v1":
+        raise _BlockedInput("登记文件 experiment_id 与固定信号日不匹配")
     symbols = freeze.get("research_pool", {}).get("symbols")
     if tuple(symbols or ()) != FIXED_SYMBOLS:
         raise _BlockedInput("登记冻结文件中的固定研究池与本入口不一致")
@@ -349,13 +359,25 @@ def _validate_frozen_sources(freeze: dict[str, Any], paths: dict[str, Path], has
             document = Path(__file__).resolve().parents[3] / document
         if not document.is_file() or _sha(document) != doc_item["sha256"]:
             raise _BlockedInput("实验登记文档与冻结 SHA-256 不匹配")
-    strategy_item = frozen.get("strategy_implementation")
-    if isinstance(strategy_item, dict) and strategy_item.get("path") and strategy_item.get("sha256"):
-        strategy_file = Path(strategy_item["path"])
-        if not strategy_file.is_absolute():
-            strategy_file = Path(__file__).resolve().parents[3] / strategy_file
-        if not strategy_file.is_file() or _sha(strategy_file) != strategy_item["sha256"]:
-            raise _BlockedInput("动量计算实现与登记时冻结的 SHA-256 不一致")
+    code_keys = (
+        "strategy_implementation", "forward_ranking_implementation", "capture_implementation",
+        "baostock_adapter", "scheduled_runner",
+    )
+    if freeze.get("experiment_id") != EXPERIMENT_ID:
+        missing_code = [key for key in code_keys if not isinstance(frozen.get(key), dict)]
+        if missing_code:
+            raise _BlockedInput("新实验登记缺少代码哈希：" + ", ".join(missing_code))
+    for key in code_keys:
+        item = frozen.get(key)
+        if item is None:
+            continue
+        if not isinstance(item, dict) or not item.get("path") or not item.get("sha256"):
+            raise _BlockedInput(f"登记冻结代码输入 {key} 缺路径或 SHA-256")
+        source = Path(item["path"])
+        if not source.is_absolute():
+            source = Path(__file__).resolve().parents[3] / source
+        if not source.is_file() or _sha(source) != item["sha256"]:
+            raise _BlockedInput(f"代码输入 {key} 与登记时冻结的 SHA-256 不一致")
     calendar_item = frozen.get("calendar")
     if isinstance(calendar_item, dict) and calendar_item.get("path"):
         frozen_calendar = Path(calendar_item["path"])
@@ -374,13 +396,24 @@ def _validate_frozen_sources(freeze: dict[str, Any], paths: dict[str, Path], has
 
 def _validate_capture_manifest(
     capture: dict[str, Any], *, signal_day: date, paths: dict[str, Path],
-    hashes: dict[str, str | None], mode: str, now: datetime,
+    hashes: dict[str, str | None], experiment_id: str, mode: str, now: datetime,
 ) -> dict[str, str]:
     """验证采集清单与本次排名输入、来源接口及封存响应绑定。参数：capture 为清单，signal_day/paths/hashes/mode/now 定义核验范围。返回：逐项来源核验状态。异常：固定池、哈希、响应原件、请求接口、抓取时间或封条不一致时阻断；供应商发布时间仍须单独标未验证。"""
-    if capture.get("experiment_id") != EXPERIMENT_ID:
+    if capture.get("experiment_id") != experiment_id:
         raise _BlockedInput("采集清单 experiment_id 与本入口不匹配")
     if capture.get("signal_date") != signal_day.isoformat():
         raise _BlockedInput("采集清单 signal_date 与请求日期不匹配")
+    freeze = _read_json(paths["registration_freeze"])
+    code_keys = (
+        "strategy_implementation", "forward_ranking_implementation", "capture_implementation",
+        "baostock_adapter", "scheduled_runner",
+    )
+    expected_code_hashes = {
+        key: item["sha256"] for key, item in freeze.get("frozen_input_files", {}).items()
+        if key in code_keys and isinstance(item, dict)
+    }
+    if expected_code_hashes and capture.get("code_sha256") != expected_code_hashes:
+        raise _BlockedInput("采集清单代码哈希与登记冻结不一致")
     bound = capture.get("input_sha256")
     if not isinstance(bound, dict):
         raise _BlockedInput("采集清单缺少 input_sha256 绑定")

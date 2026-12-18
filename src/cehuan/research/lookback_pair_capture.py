@@ -21,7 +21,7 @@ from cehuan.data.baostock_adapter import (
 from cehuan.data.canonical import BAR_COLUMNS, canonical_symbol, normalize_bar_frame, write_bars
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.data.symbols import canonical_baostock_symbol
-from cehuan.research.lookback_pair import EXPERIMENT_ID, FIXED_SYMBOLS
+from cehuan.research.lookback_pair import FIXED_SYMBOLS
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -51,8 +51,6 @@ def capture_lookback_pair_inputs(
 ) -> dict[str, Any]:
     """按冻结登记采集一次 lookback 配对实验输入。参数：output_dir 为唯一归档目录，freeze/config/pool/identity 路径绑定登记输入，signal_date 固定观察日，resume 控制续跑，now/clock_fn 提供受控时钟，session_factory 注入数据会话。返回：采集状态和 manifest。副作用：发起有限 BaoStock 请求并保存每次响应。异常：日期/时段、目录、锁或冻结哈希不合法时阻断；不调用排名器。"""
     signal_day = date.fromisoformat(signal_date)
-    if signal_date != "2026-12-17":
-        raise ValueError("本采集器只适用于登记冻结的 2026-12-17")
     target = Path(output_dir).expanduser().resolve()
     started = _utc(now) if now else datetime.now(timezone.utc)
     local = started.astimezone(SHANGHAI)
@@ -61,7 +59,7 @@ def capture_lookback_pair_inputs(
     if not target.exists() and resume:
         raise FileNotFoundError(f"--resume 指定的采集目录不存在：{target}")
     if local.date() != signal_day:
-        raise ValueError("采集入口只允许在登记的实际信号日运行；当前不是 2026-12-17")
+        raise ValueError(f"采集入口只允许在登记的实际信号日 {signal_day} 运行")
     if local.time() < time(15, 6):
         raise ValueError("首采窗口从信号日 15:06 开始；尚未开始，不创建采集目录")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -110,6 +108,9 @@ def _capture_locked(
         raise ValueError("采集目录缺少 capture-progress.json，不能续跑")
 
     freeze = _load_freeze(freeze_path)
+    if freeze["signal_observation"]["fixed_signal_date"] != signal_day.isoformat():
+        raise ValueError("请求信号日与独立实验冻结登记不一致")
+    experiment_id = freeze["experiment_id"]
     inputs = {
         "registration_freeze": _sha(freeze_path),
         "config": _sha_required(config_path, "strategy config"),
@@ -119,7 +120,7 @@ def _capture_locked(
     _validate_freeze_inputs(freeze, config_path, pool_path, inputs)
     if resume:
         progress = json.loads(progress_path.read_text(encoding="utf-8"))
-        if progress.get("experiment_id") != EXPERIMENT_ID or progress.get("signal_date") != signal_day.isoformat():
+        if progress.get("experiment_id") != experiment_id or progress.get("signal_date") != signal_day.isoformat():
             raise ValueError("续跑目录与固定实验 ID 或信号日不一致")
         if progress.get("source_sha256") != inputs:
             raise ValueError("续跑时冻结源文件发生变化；不得在本目录续跑")
@@ -127,7 +128,7 @@ def _capture_locked(
             raise ValueError("该采集阶段已执行或时间倒退；拒绝重复请求")
     else:
         if stage != 1:
-            progress = _initial_progress(target, signal_day, inputs, now)
+            progress = _initial_progress(target, signal_day, experiment_id, inputs, now)
             progress["status"] = "NEEDS_DATA_MISSED_INITIAL_CAPTURE_WINDOW"
             progress["blocking_reasons"].append("未在 15:06—15:20 首采窗口启动；固定日期不补采")
             progress["last_stage"] = stage
@@ -135,7 +136,7 @@ def _capture_locked(
             _write_stage_manifest(target, stage, progress)
             _write_capture_failure_manifest(target, progress, now)
             return {"output_dir": str(target), "manifest": progress}
-        progress = _initial_progress(target, signal_day, inputs, now)
+        progress = _initial_progress(target, signal_day, experiment_id, inputs, now)
 
     if local.date() != signal_day:
         progress["status"] = "NEEDS_DATA_NOT_SIGNAL_DATE"
@@ -208,12 +209,14 @@ def _capture_locked(
     return {"output_dir": str(target), "manifest": progress}
 
 
-def _initial_progress(target: Path, signal_day: date, source_sha: dict[str, str], now: datetime) -> dict[str, Any]:
+def _initial_progress(
+    target: Path, signal_day: date, experiment_id: str, source_sha: dict[str, str], now: datetime,
+) -> dict[str, Any]:
     """构造首次采集进度清单。参数：target 为新目录，signal_day 为登记日，source_sha 为冻结输入摘要，now 为开始时点。返回：初始状态字典。副作用：创建 raw/request 子目录；发布时点明确为未知。"""
     (target / "raw" / "requests").mkdir(parents=True, exist_ok=True)
     return {
         "schema_version": 1,
-        "experiment_id": EXPERIMENT_ID,
+        "experiment_id": experiment_id,
         "signal_date": signal_day.isoformat(),
         "classification": "FORWARD_PAPER_CAPTURE_ONLY",
         "status": "CAPTURE_IN_PROGRESS",
@@ -258,10 +261,10 @@ def _scheduled_stage(local: datetime) -> int:
     return 3
 
 
-def _inside_stage_window(stage: int, value: datetime) -> bool:
+def _inside_stage_window(stage: int, value: datetime, signal_date: str) -> bool:
     """判断某次尝试是否仍处于登记阶段内。参数：stage 为阶段编号，value 为带时区时间。返回：是否在固定日期和时间窗内；不会扩展截止时点。"""
     local = _utc(value).astimezone(SHANGHAI)
-    if local.date().isoformat() != "2026-12-17":
+    if local.date().isoformat() != signal_date:
         return False
     current = local.time()
     return {
@@ -276,7 +279,7 @@ def _attempt_calendar(
     now: datetime, clock_fn: Callable[[], datetime],
 ) -> None:
     """在允许时窗内尝试一次交易日历请求并据此生成依赖请求。参数：progress/target 保存状态，session_factory 建立会话，stage/now/clock_fn 控制时间。返回：None。副作用：记录原始响应及请求状态；窗口关闭时记录未尝试。"""
-    if not _inside_stage_window(stage, clock_fn()):
+    if not _inside_stage_window(stage, clock_fn(), progress["signal_date"]):
         record = progress["requests"].setdefault("calendar", _new_request())
         record["status"] = "NOT_ATTEMPTED_WINDOW_CLOSED"
         progress["capture_cutoff_reached"] = True
@@ -387,7 +390,7 @@ def _attempt_pending(
     ]
     if not pending:
         return
-    if not _inside_stage_window(stage, clock_fn()):
+    if not _inside_stage_window(stage, clock_fn(), progress["signal_date"]):
         progress["capture_cutoff_reached"] = True
         return
     session = session_factory(
@@ -401,7 +404,7 @@ def _attempt_pending(
             progress["provider_package_version"] = getattr(session, "package_version", None)
             _record_session_start(progress, session)
             for key, call in pending:
-                if not _inside_stage_window(stage, clock_fn()):
+                if not _inside_stage_window(stage, clock_fn(), progress["signal_date"]):
                     progress["capture_cutoff_reached"] = True
                     break
                 _attempt_request_with_session(progress, target, session, key, call, stage, now, clock_fn)
@@ -439,7 +442,7 @@ def _attempt_request(
     clock_fn: Callable[[], datetime],
 ) -> None:
     """为一项待办创建数据会话并调用单次请求。参数：progress/target 为状态目录，session_factory 为会话构造器，stage/now 定义尝试阶段，key/call 标识任务，clock_fn 记录本机时点。返回：None；实际请求转交带会话执行器，初始化失败也留失败记录。"""
-    if not _inside_stage_window(stage, clock_fn()):
+    if not _inside_stage_window(stage, clock_fn(), progress["signal_date"]):
         record = progress["requests"].setdefault(key, _new_request())
         record["status"] = "NOT_ATTEMPTED_WINDOW_CLOSED"
         progress["capture_cutoff_reached"] = True
@@ -452,7 +455,7 @@ def _attempt_request(
         with session:
             progress["provider_package_version"] = getattr(session, "package_version", None)
             _record_session_start(progress, session)
-            if not _inside_stage_window(stage, clock_fn()):
+            if not _inside_stage_window(stage, clock_fn(), progress["signal_date"]):
                 progress["capture_cutoff_reached"] = True
                 return
             _attempt_request_with_session(progress, target, session, key, call, stage, now, clock_fn)
@@ -833,7 +836,7 @@ def _seal_capture(
     manifest = {
         "schema_version": 1,
         "capture_id": target.name,
-        "experiment_id": EXPERIMENT_ID,
+        "experiment_id": progress["experiment_id"],
         "signal_date": progress["signal_date"],
         "provider": "BaoStock",
         "provider_package_version": progress.get("provider_package_version"),
@@ -854,6 +857,14 @@ def _seal_capture(
         "capture_layer": progress["capture_layer"],
         "input_sha256": input_hashes,
         "source_sha256": progress["source_sha256"],
+        "code_sha256": {
+            key: _sha(_resolve_repo_path(item["path"]))
+            for key, item in _load_freeze(freeze_path).get("frozen_input_files", {}).items()
+            if key in {
+                "strategy_implementation", "forward_ranking_implementation", "capture_implementation",
+                "baostock_adapter", "scheduled_runner",
+            }
+        },
         "raw_responses": raw_responses,
         "session_events": list(progress.get("session_events", [])),
         "request_attempts": progress["requests"],
@@ -1096,8 +1107,10 @@ def _load_freeze(path: Path) -> dict[str, Any]:
     if not seal.is_file() or _sha(path) != seal.read_text(encoding="ascii").split()[0].lower():
         raise ValueError("registration-freeze.json 的 SHA-256 封条不匹配")
     value = json.loads(path.read_text(encoding="utf-8"))
-    if value.get("experiment_id") != EXPERIMENT_ID or value.get("signal_observation", {}).get("fixed_signal_date") != "2026-12-17":
-        raise ValueError("冻结清单与本 lookback 配对实验不匹配")
+    signal_date = value.get("signal_observation", {}).get("fixed_signal_date")
+    expected_id = f"lookback-10-vs-20-forward-{str(signal_date).replace('-', '')}-v1"
+    if not isinstance(signal_date, str) or value.get("experiment_id") != expected_id:
+        raise ValueError("冻结清单 experiment_id 必须与唯一固定信号日对应")
     if tuple(value.get("research_pool", {}).get("symbols", [])) != FIXED_SYMBOLS:
         raise ValueError("冻结清单证券池与登记固定池不匹配")
     return value
@@ -1106,11 +1119,12 @@ def _load_freeze(path: Path) -> dict[str, Any]:
 def _validate_freeze_inputs(freeze: dict[str, Any], config: Path, pool: Path, input_hashes: dict[str, str]) -> None:
     """对照登记清单核验当前配置和研究池文件。参数：freeze 为登记内容，config/pool 为输入路径，input_hashes 为本次摘要。返回：全部一致时 None。异常：路径、哈希或固定代码顺序变化时拒绝。"""
     observation = freeze.get("signal_observation", {})
+    signal_date = observation.get("fixed_signal_date")
     expected_schedule = {
-        "signal_capture_start_local": "2026-12-17T15:06:00+08:00",
-        "retry_local_times": ["2026-12-17T15:20:00+08:00", "2026-12-17T15:35:00+08:00"],
-        "capture_cutoff_local": "2026-12-17T15:45:00+08:00",
-        "seal_cutoff_local": "2026-12-17T16:00:00+08:00",
+        "signal_capture_start_local": f"{signal_date}T15:06:00+08:00",
+        "retry_local_times": [f"{signal_date}T15:20:00+08:00", f"{signal_date}T15:35:00+08:00"],
+        "capture_cutoff_local": f"{signal_date}T15:45:00+08:00",
+        "seal_cutoff_local": f"{signal_date}T16:00:00+08:00",
     }
     for key, expected in expected_schedule.items():
         if observation.get(key) != expected:
@@ -1134,6 +1148,23 @@ def _validate_freeze_inputs(freeze: dict[str, Any], config: Path, pool: Path, in
     doc_path = _repo_root() / doc.get("path", "")
     if not doc_path.is_file() or _sha(doc_path) != doc.get("sha256"):
         raise ValueError("登记文档哈希与私有冻结清单不匹配")
+    code_keys = (
+        "strategy_implementation", "forward_ranking_implementation", "capture_implementation",
+        "baostock_adapter", "scheduled_runner",
+    )
+    if freeze.get("experiment_id") != "lookback-10-vs-20-forward-20261217-v1":
+        missing_code = [key for key in code_keys if not isinstance(files.get(key), dict)]
+        if missing_code:
+            raise ValueError("新实验冻结登记缺少代码输入：" + ", ".join(missing_code))
+    for key in code_keys:
+        item = files.get(key)
+        if item is None:
+            continue
+        if not isinstance(item, dict):
+            raise ValueError(f"登记冻结缺少代码输入 {key}")
+        source = _resolve_repo_path(item.get("path", ""))
+        if not source.is_file() or _sha(source) != item.get("sha256"):
+            raise ValueError(f"实验代码输入 {key} 与冻结 SHA-256 不匹配")
 
 
 def _listed_on(basic: pd.Series | None, day: str) -> Any:
@@ -1257,3 +1288,9 @@ def _iso(value: datetime) -> str:
 def _repo_root() -> Path:
     """返回仓库根目录。返回：从模块位置推导的绝对 Path；不依赖当前工作目录。"""
     return Path(__file__).resolve().parents[3]
+
+
+def _resolve_repo_path(value: str) -> Path:
+    """将冻结清单中的代码路径解析为绝对路径。参数：value 为仓库相对或绝对路径。返回：规范 Path。"""
+    path = Path(value)
+    return path if path.is_absolute() else _repo_root() / path

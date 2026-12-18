@@ -361,7 +361,9 @@ def test_frozen_momentum_implementation_hash_mismatch_blocks(tmp_path: Path) -> 
 
     result = _run(inputs, tmp_path / "strategy-hash-run")
     assert result["manifest"]["status"] == "NEEDS_DATA"
-    assert "动量计算实现" in " ".join(result["manifest"]["blocking_reasons"])
+    reason = " ".join(result["manifest"]["blocking_reasons"])
+    assert "strategy_implementation" in reason
+    assert "SHA-256 不一致" in reason
     assert not (Path(result["output_dir"]) / "ranking-20d.csv").exists()
 
 
