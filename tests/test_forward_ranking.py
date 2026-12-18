@@ -243,14 +243,14 @@ def test_forward_ranking_rejects_capture_manifest_changed_during_run(tmp_path: P
         "trusted_external_timestamp": "UNVERIFIED",
     }), encoding="utf-8")
     calendar, universe = _calendar_and_universe(tmp_path, bars, signal_date)
-    original_rank = module.rank_precomputed_day
+    original_audit = module.build_candidate_audit
 
     def mutate_capture(*args: object, **kwargs: object) -> pd.DataFrame:
-        """实现测试替身test_forward_ranking_rejects_capture_manifest_changed_during_run的修改采集行为；用于控制被测代码与断言，不访问真实服务。 参数：`*args`：参数场景输入；`**kwargs`：代码标识“kwargs”（含义待核实）场景输入。 返回：pd.DataFrame，供调用处构造夹具或断言复用。"""
+        """在候选计算期间改写采集清单。"""
         capture.write_text(capture.read_text(encoding="utf-8") + " ", encoding="utf-8")
-        return original_rank(*args, **kwargs)
+        return original_audit(*args, **kwargs)
 
-    monkeypatch.setattr(module, "rank_precomputed_day", mutate_capture)
+    monkeypatch.setattr(module, "build_candidate_audit", mutate_capture)
     result = create_paper_ranking_artifact(
         bars_path=bars, config_path=repo / "configs/default.toml", signal_date=signal_date,
         output_dir=tmp_path / "forward-mutated-manifest", classification="FORWARD_PAPER",
@@ -261,7 +261,10 @@ def test_forward_ranking_rejects_capture_manifest_changed_during_run(tmp_path: P
     manifest = result["manifest"]
     assert manifest["status"] == "FAILED_INPUT_CHANGED_DURING_RUN"
     assert "行情抓取清单在生成排名期间发生变化" in manifest["blocking_reasons"]
-    assert not (Path(result["output_dir"]) / "ranking.csv").exists()
+    for file_name in ("ranking.csv", "candidate-audit.csv", "h1-ranking.csv", "ranking-difference.csv"):
+        assert not (Path(result["output_dir"]) / file_name).exists()
+    for key in ("ranking_file", "candidate_audit_file", "h1_ranking_file", "ranking_difference_file"):
+        assert key not in manifest
 
 
 def test_forward_ranking_blocks_instead_of_silently_shrinking_pool_on_missing_session(tmp_path: Path) -> None:

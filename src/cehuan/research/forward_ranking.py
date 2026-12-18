@@ -21,7 +21,7 @@ from cehuan.data.calendar import (
     normalize_trading_calendar,
     validate_bars_against_calendar,
 )
-from cehuan.signals.strategy import add_momentum, build_candidate_audit, rank_precomputed_day
+from cehuan.signals.strategy import add_momentum, build_candidate_audit
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -250,12 +250,19 @@ def create_paper_ranking_artifact(
             day = features.loc[features["trade_date"].eq(signal_day.isoformat())].copy()
             if day.empty:
                 raise ValueError("行情中没有 signal_date 对应的收盘行")
-            ranked = rank_precomputed_day(
-                day, config["strategy"], config["market"], require_order_rules=False,
-            ).copy()
-            ranked["signal_date"] = signal_day.isoformat()
-            ranked["selected_target"] = ranked["rank"].le(int(config["strategy"]["max_positions"]))
-            ranking = ranked[["signal_date", "symbol", "momentum", "rank", "selected_target"]].copy()
+            candidate_audit = build_candidate_audit(
+                day,
+                config["strategy"],
+                config["market"],
+                lookback_sessions=int(config["strategy"]["lookback_sessions"]),
+                max_positions=int(config["strategy"]["max_positions"]),
+                require_order_rules=False,
+            )
+            ranking = candidate_audit.loc[
+                candidate_audit["rank"].notna(), ["signal_date", "symbol", "momentum", "rank", "selected_target"],
+            ].copy()
+            ranking["rank"] = ranking["rank"].astype(int)
+            ranking = ranking.sort_values("rank", ignore_index=True)
             # 全部信号低于冻结门槛时，空排名是有效的“空目标”，不能伪造成输入失败。
             generated = datetime.now(timezone.utc) if now_utc is None else _coerce_utc(now_utc)
             report["ranking_generated_at_utc"] = _iso_utc(generated)
@@ -266,14 +273,6 @@ def create_paper_ranking_artifact(
             ranking.to_csv(ranking_path, index=False)
             report["ranking_file_sha256"] = _sha256(ranking_path)
             report["ranking_file"] = "ranking.csv"
-            candidate_audit = build_candidate_audit(
-                day,
-                config["strategy"],
-                config["market"],
-                lookback_sessions=int(config["strategy"]["lookback_sessions"]),
-                max_positions=int(config["strategy"]["max_positions"]),
-                require_order_rules=False,
-            )
             candidate_audit_path = staging / "candidate-audit.csv"
             candidate_audit.to_csv(candidate_audit_path, index=False)
             report["candidate_audit_file"] = "candidate-audit.csv"
@@ -300,53 +299,21 @@ def create_paper_ranking_artifact(
                 "lookback_sessions": config.get("strategy", {}).get("lookback_sessions"),
                 "max_positions": config.get("strategy", {}).get("max_positions"),
             }
-        if bars_file.is_file() and report["input_data_sha256"] != _sha256(bars_file):
-            report["status"] = "FAILED_INPUT_CHANGED_DURING_RUN"
-            report["blocking_reasons"] = ["行情源文件在生成排名期间发生变化"]
-            report.pop("ranking_file", None)
-            report["ranking_file_sha256"] = None
-            (staging / "ranking.csv").unlink(missing_ok=True)
-            (staging / "candidate-audit.csv").unlink(missing_ok=True)
-            (staging / "h1-ranking.csv").unlink(missing_ok=True)
-            (staging / "ranking-difference.csv").unlink(missing_ok=True)
-        if config_file.is_file() and report["config_sha256"] != _sha256(config_file):
-            report["status"] = "FAILED_INPUT_CHANGED_DURING_RUN"
-            report.setdefault("blocking_reasons", []).append("配置文件在生成排名期间发生变化")
-            report.pop("ranking_file", None)
-            report["ranking_file_sha256"] = None
-            (staging / "ranking.csv").unlink(missing_ok=True)
-            (staging / "candidate-audit.csv").unlink(missing_ok=True)
-            (staging / "h1-ranking.csv").unlink(missing_ok=True)
-            (staging / "ranking-difference.csv").unlink(missing_ok=True)
-        if capture_file is not None:
-            current_capture_hash = _sha256(capture_file) if capture_file.is_file() else None
-            if report["source_capture_manifest_sha256"] != current_capture_hash:
-                report["status"] = "FAILED_INPUT_CHANGED_DURING_RUN"
-                report.setdefault("blocking_reasons", []).append("行情抓取清单在生成排名期间发生变化")
-                report.pop("ranking_file", None)
-                report["ranking_file_sha256"] = None
-                (staging / "ranking.csv").unlink(missing_ok=True)
-                (staging / "candidate-audit.csv").unlink(missing_ok=True)
-                (staging / "h1-ranking.csv").unlink(missing_ok=True)
-                (staging / "ranking-difference.csv").unlink(missing_ok=True)
-        for label, input_file, key in (
+        changed_inputs = []
+        for label, path, hash_key in (
+            ("行情源文件", bars_file, "input_data_sha256"),
+            ("配置文件", config_file, "config_sha256"),
+            ("行情抓取清单", capture_file, "source_capture_manifest_sha256"),
             ("交易日历", calendar_file, "trading_calendar_sha256"),
             ("点时股票池", universe_file, "universe_sha256"),
         ):
-            if input_file is not None:
-                current_hash = _sha256(input_file) if input_file.is_file() else None
-                if report[key] != current_hash:
-                    report["status"] = "FAILED_INPUT_CHANGED_DURING_RUN"
-                    report.setdefault("blocking_reasons", []).append(f"{label}文件在生成排名期间发生变化")
-                    report.pop("ranking_file", None)
-                    report["ranking_file_sha256"] = None
-                    (staging / "ranking.csv").unlink(missing_ok=True)
-                    (staging / "candidate-audit.csv").unlink(missing_ok=True)
-                    (staging / "h1-ranking.csv").unlink(missing_ok=True)
-                    (staging / "ranking-difference.csv").unlink(missing_ok=True)
-        if not (staging / "candidate-audit.csv").is_file():
-            report.pop("candidate_audit_file", None)
-            report.pop("candidate_audit_file_sha256", None)
+            current_hash = _sha256(path) if path is not None and path.is_file() else None
+            if report[hash_key] != current_hash:
+                changed_inputs.append(f"{label}在生成排名期间发生变化")
+        if changed_inputs:
+            report["status"] = "FAILED_INPUT_CHANGED_DURING_RUN"
+            report.setdefault("blocking_reasons", []).extend(changed_inputs)
+            _discard_ranking_outputs(staging, report)
         report["finished_at_utc"] = _iso_utc(datetime.now(timezone.utc))
         manifest_path = staging / "paper-ranking-manifest.json"
         manifest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -379,12 +346,7 @@ def create_paper_ranking_artifact(
             report["status"] = "FAILED_INPUT"
             report.setdefault("blocking_reasons", []).append(f"排名生成未完成: {type(exc).__name__}: {exc}")
         report["candidate_count"] = 0
-        report.pop("ranking_file", None)
-        report["ranking_file_sha256"] = None
-        (staging / "ranking.csv").unlink(missing_ok=True)
-        (staging / "candidate-audit.csv").unlink(missing_ok=True)
-        (staging / "h1-ranking.csv").unlink(missing_ok=True)
-        (staging / "ranking-difference.csv").unlink(missing_ok=True)
+        _discard_ranking_outputs(staging, report)
         report["finished_at_utc"] = _iso_utc(datetime.now(timezone.utc))
         (staging / "paper-ranking-manifest.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         try:
@@ -395,6 +357,20 @@ def create_paper_ranking_artifact(
             pass
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+def _discard_ranking_outputs(staging: Path, report: dict[str, Any]) -> None:
+    """保留输入审计，撤回失败运行的排名文件及其清单引用。"""
+    for file_name, manifest_key in (
+        ("ranking.csv", "ranking_file"),
+        ("candidate-audit.csv", "candidate_audit_file"),
+        ("h1-ranking.csv", "h1_ranking_file"),
+        ("ranking-difference.csv", "ranking_difference_file"),
+    ):
+        (staging / file_name).unlink(missing_ok=True)
+        report.pop(manifest_key, None)
+        report.pop(f"{manifest_key}_sha256", None)
+    report["ranking_file_sha256"] = None
 
 
 def _forward_input_readiness(

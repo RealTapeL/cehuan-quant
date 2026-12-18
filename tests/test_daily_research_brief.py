@@ -15,7 +15,6 @@ from cehuan.config import load_config
 from cehuan.data.calendar import normalize_trading_calendar
 from cehuan.research.controlled_experiments import build_experiment_capabilities
 from cehuan.research.daily_research_brief import (
-    _daily_rows_from_sealed_candidate_audit,
     _fixed_pool_daily_rows,
     _report_markdown,
     _rejected_hypothesis_audit,
@@ -333,7 +332,7 @@ def test_sealed_candidate_audit_uses_non_twenty_day_config_and_matches_ranking()
         {"symbol": symbol, "window_status": "COMPLETE", "suspended_sessions": ""}
         for symbol in ("SH600000", "SZ000001")
     ])
-    rows = _daily_rows_from_sealed_candidate_audit(
+    rows = _fixed_pool_daily_rows(
         candidate_audit=audit, sealed_ranking=ranking, bars=bars, universe=universe,
         window_audit=window, config=config, signal_date=signal_date, previous_rank_by_symbol=None,
     )
@@ -343,17 +342,36 @@ def test_sealed_candidate_audit_uses_non_twenty_day_config_and_matches_ranking()
     assert by_symbol["SZ000001"]["baseline_selection"] == "落选"
     assert "10 日动量" in by_symbol["SZ000001"]["baseline_reason"]
 
+    assert rows == _fixed_pool_daily_rows(
+        bars=bars, universe=universe, window_audit=window, sealed_ranking=ranking,
+        config=config, signal_date=signal_date, previous_rank_by_symbol=None,
+    )
+    assert by_symbol["SH600000"]["rank_change"] == "无可比的上一份有效同池日报"
+    after_empty_ranking = _fixed_pool_daily_rows(
+        candidate_audit=audit, bars=bars, universe=universe, window_audit=window,
+        sealed_ranking=ranking, config=config, signal_date=signal_date, previous_rank_by_symbol={},
+    )
+    assert after_empty_ranking[0]["rank_change"] == "未入候选 → #1"
+
+    changed_membership = audit.copy()
+    changed_membership.loc[changed_membership["symbol"].eq("SH600000"), "pool_status"] = "UNKNOWN"
+    with pytest.raises(ValueError, match="与点时成员状态不一致"):
+        _fixed_pool_daily_rows(
+            candidate_audit=changed_membership, sealed_ranking=ranking, bars=bars, universe=universe,
+            window_audit=window, config=config, signal_date=signal_date, previous_rank_by_symbol=None,
+        )
+
     wrong_period = config | {"strategy": config["strategy"] | {"lookback_sessions": 20}}
     with pytest.raises(ValueError, match="动量周期与配置不一致"):
-        _daily_rows_from_sealed_candidate_audit(
+        _fixed_pool_daily_rows(
             candidate_audit=audit, sealed_ranking=ranking, bars=bars, universe=universe,
             window_audit=window, config=wrong_period, signal_date=signal_date, previous_rank_by_symbol=None,
         )
 
     changed_ranking = ranking.copy()
     changed_ranking.loc[0, "rank"] = 2
-    with pytest.raises(ValueError, match="与 ranking.csv 不一致"):
-        _daily_rows_from_sealed_candidate_audit(
+    with pytest.raises(ValueError, match="与封存排名不一致"):
+        _fixed_pool_daily_rows(
             candidate_audit=audit, sealed_ranking=changed_ranking, bars=bars, universe=universe,
             window_audit=window, config=config, signal_date=signal_date, previous_rank_by_symbol=None,
         )

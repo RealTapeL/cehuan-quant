@@ -271,7 +271,7 @@ def run_daily_paper_workflow(
             "config": _sha(config_file) if config_file.is_file() else None,
             "identity_events": _sha(identity_file) if identity_file.is_file() else None,
         },
-        "request_attempt_policy": "one serialized attempt per required endpoint; SDK retries disabled",
+        "request_attempt_policy": "one initial attempt and at most one adapter retry for transport or expired sessions; successful responses are reused",
         "requests": {},
         "raw_responses": [],
         "required_sessions": [],
@@ -305,8 +305,8 @@ def run_daily_paper_workflow(
         session = session_factory(
             socket_timeout_seconds=20.0,
             minimum_interval_seconds=1.0,
-            max_retries=0,
-            retry_base_seconds=0.0,
+            max_retries=1,
+            retry_base_seconds=2.0,
         )
         with session:
             manifest["provider_package_version"] = getattr(session, "package_version", None)
@@ -605,7 +605,7 @@ def _request(
     call: Callable[[], pd.DataFrame], symbols: tuple[str, ...],
     clock_fn: Callable[[], datetime],
 ) -> pd.DataFrame | None:
-    """执行并记录单次数据请求及响应校验。参数：session/manifest/raw_dir/raw_frames 为采集状态，request_id 标识任务，call 为供应商调用，symbols 为固定证券集合，clock_fn 记录本机时点。返回：响应 DataFrame 或 None。副作用：保存原始响应文件、行数/字段、哈希和脱敏请求日志；每项只尝试一次，响应校验失败不伪装成功。"""
+    """执行并记录单次数据请求及响应校验。参数：session/manifest/raw_dir/raw_frames 为采集状态，request_id 标识任务，call 为供应商调用，symbols 为固定证券集合，clock_fn 记录本机时点。返回：响应 DataFrame 或 None。副作用：保存原始响应文件、行数/字段、哈希和脱敏请求日志；适配器最多重试一次传输或会话过期错误，响应校验失败仍保留为失败。"""
     started = _clock_now(clock_fn, None)
     log_start = len(getattr(session, "request_log", []))
     frame: pd.DataFrame | None = None
@@ -630,10 +630,14 @@ def _request(
         raw_hash = None
         relative = None
     completed = _clock_now(clock_fn, started)
+    request_log = _sanitize_request_log(getattr(session, "request_log", [])[log_start:])
+    query_attempts = sum(
+        item.get("endpoint") not in {"login", "logout"} for item in request_log
+    )
     requests = manifest.setdefault("requests", {})
     requests[request_id] = {
         "status": status,
-        "attempt_count": 1,
+        "attempt_count": max(1, query_attempts),
         "started_at_utc": _iso(started),
         "completed_at_utc": _iso(completed),
         "response_rows": int(len(frame)) if frame is not None else None,
@@ -641,7 +645,7 @@ def _request(
         "raw_response_path": str(relative) if relative else None,
         "raw_response_sha256": raw_hash,
         "error_category": error_type,
-        "request_log": _sanitize_request_log(getattr(session, "request_log", [])[log_start:]),
+        "request_log": request_log,
     }
     manifest.setdefault("raw_responses", [])
     if relative:

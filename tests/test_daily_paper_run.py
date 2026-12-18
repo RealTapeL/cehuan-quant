@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pytest
 
+from cehuan.cli import daily_research as daily_cli
+from cehuan.cli import main as cli
 from cehuan.data.security_identity import IDENTITY_EVENT_COLUMNS
 from cehuan.research import daily_paper_run
 from cehuan.research import daily_research_brief
@@ -188,7 +190,8 @@ def test_daily_paper_workflow_synthetic_capture_rank_and_brief(tmp_path: Path, m
     brief_manifest = json.loads((Path(manifest["brief_path"]).parent / "brief-manifest.json").read_text(encoding="utf-8"))
     report_text = (run_dir / "daily-run-report.md").read_text(encoding="utf-8")
 
-    assert factory_arguments[0]["max_retries"] == 0
+    assert factory_arguments[0]["max_retries"] == 1
+    assert factory_arguments[0]["retry_base_seconds"] == 2.0
     assert manifest["status"] == "COMPLETED_DAILY_PAPER_BRIEF"
     assert manifest["rankings_generated"] is True
     assert manifest["model_calls"] == 1
@@ -425,3 +428,124 @@ def test_modified_raw_response_hash_blocks_ranking_and_model(tmp_path: Path, mon
     assert any("原始响应缺失或哈希错误" in reason for reason in capture["blocking_reasons"])
     assert not (run_dir / "ranking" / "paper-ranking-manifest.json").exists()
     assert not list((tmp_path / "outputs" / "daily-briefs").glob("*/brief-manifest.json"))
+
+
+@pytest.mark.parametrize("omit_signal_member", [False, True], ids=["ready", "needs-data"])
+def test_daily_commands_keep_exit_codes_and_artifacts(tmp_path, monkeypatch, capsys, omit_signal_member):
+    """实际 CLI 调度两条日报命令，仅替换时钟和供应商会话。"""
+    monkeypatch.setattr(cli, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(daily_paper_run, "REPO_ROOT", tmp_path)
+    pool, config, identity = _inputs(tmp_path / "inputs")
+    start = datetime.fromisoformat(f"{SIGNAL_DATE}T18:30:00+08:00")
+    dates = pd.bdate_range(end=SIGNAL_DATE, periods=21).strftime("%Y-%m-%d").tolist()
+
+    def workflow(**kwargs):
+        return daily_paper_run.run_daily_paper_workflow(
+            **kwargs, now=start, clock_fn=_clock(start),
+            session_factory=lambda **opts: _SyntheticBaoStock(dates=dates, omit_signal_member=omit_signal_member, **opts),
+        )
+
+    def brief(**kwargs):
+        return daily_research_brief.run_daily_research_brief(**kwargs, now=start + timedelta(minutes=5))
+
+    monkeypatch.setattr(daily_cli, "run_daily_paper_workflow", workflow)
+    monkeypatch.setattr(daily_cli, "run_daily_research_brief", brief)
+    expected_code = 2 if omit_signal_member else 0
+    paper_code = cli.main([
+        "daily-paper-run", "--pool", str(pool.relative_to(tmp_path)), "--config", str(config),
+        "--identity-events", str(identity.relative_to(tmp_path)), "--model-mode", "stub",
+    ])
+    output = capsys.readouterr()
+    assert paper_code == expected_code, output.err
+    summary = json.loads(output.out)
+    assert summary["status"] == ("NEEDS_DATA" if omit_signal_member else "COMPLETED_DAILY_PAPER_BRIEF")
+    assert summary["llm_request_count"] == 0
+    assert summary["ranking_generated"] is not omit_signal_member
+    assert Path(summary["report"]).is_file()
+
+    capture_dir = Path(summary["output_dir"])
+    brief_code = cli.main([
+        "daily-research-brief", "--calendar", str(capture_dir / "trading-calendar.csv"),
+        "--ranking-root", str(capture_dir), "--config", str(config), "--model-mode", "stub",
+    ])
+    output = capsys.readouterr()
+    assert brief_code == expected_code, output.err
+    summary = json.loads(output.out)
+    assert summary["status"] == ("NEEDS_DATA" if omit_signal_member else "COMPLETED_STUB_NOT_LLM")
+    assert summary["model_calls"] == (0 if omit_signal_member else 1)
+    assert summary["signal_date"] == SIGNAL_DATE
+    assert Path(summary["report"]).is_file()
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_daily_membership_transport_retry_audit(tmp_path, monkeypatch, retry_succeeds):
+    """验证适配器重试历史成员请求后，日报保留尝试次数并按最终响应决定是否排名。"""
+    from cehuan.data.baostock_adapter import BaoStockError
+
+    monkeypatch.setattr(daily_paper_run, "REPO_ROOT", tmp_path)
+    pool, config, identity = _inputs(tmp_path / "inputs")
+    dates = pd.bdate_range(end=SIGNAL_DATE, periods=21).strftime("%Y-%m-%d").tolist()
+    retry_day = dates[4]
+    call_log = []
+
+    class RetryingMembershipBaoStock(_SyntheticBaoStock):
+        def __init__(self, *, max_retries, **kwargs):
+            super().__init__(**kwargs)
+            assert max_retries == 1
+
+        def all_stocks(self, day):
+            if day != retry_day:
+                return super().all_stocks(day)
+
+            endpoint = f"query_all_stock({day})"
+            self.call_log.append(("membership", day))
+            self.request_log.extend([
+                {"endpoint": endpoint, "status": "failed", "category": "transport", "attempt": 1},
+                {"endpoint": "login", "status": "success", "category": "success"},
+            ])
+            if retry_succeeds:
+                frame = super().all_stocks(day)
+                self.request_log.append({"endpoint": endpoint, "status": "success", "category": "success"})
+                return frame
+
+            self.call_log.append(("membership", day))
+            self.request_log.append({
+                "endpoint": endpoint, "status": "failed", "category": "transport", "attempt": 2,
+            })
+            raise BaoStockError("synthetic timeout", category="transport", endpoint=endpoint)
+
+    start = datetime(2026, 11, 20, 18, 30, tzinfo=SHANGHAI)
+    run_dir = daily_paper_run.run_daily_paper_workflow(
+        output_root=tmp_path / "data/private/daily-paper-runs",
+        pool_path=pool, config_path=config, identity_events_path=identity,
+        brief_output_root=tmp_path / "outputs/daily-briefs",
+        model_mode="stub", now=start, clock_fn=_clock(start),
+        session_factory=lambda **kwargs: RetryingMembershipBaoStock(
+            dates=dates, call_log=call_log, **kwargs,
+        ),
+    )
+    capture = json.loads((run_dir / "capture-manifest.json").read_text())
+    manifest = json.loads((run_dir / "daily-run-manifest.json").read_text())
+    entry = capture["requests"][f"membership:{retry_day}"]
+    assert entry["attempt_count"] == 2
+    assert len(entry["request_log"]) == 3  # 两次查询和一次重新登录。
+    assert len(capture["requests"]) == 52
+    assert all(
+        item["attempt_count"] == 1
+        for request_id, item in capture["requests"].items()
+        if request_id != f"membership:{retry_day}"
+    )
+    assert call_log.count(("membership", retry_day)) == 2
+    assert all(call_log.count(("membership", day)) == 1 for day in dates if day != retry_day)
+    if retry_succeeds:
+        assert entry["status"] == "SUCCESS"
+        assert capture["status"] == "CAPTURED_INPUTS_READY"
+        assert manifest["status"] == "COMPLETED_DAILY_PAPER_BRIEF"
+        assert manifest["rankings_generated"] is True
+        assert (run_dir / entry["raw_response_path"]).is_file()
+    else:
+        assert entry["status"] == "FAILED_REQUEST"
+        assert capture["status"] == manifest["status"] == "NEEDS_DATA"
+        assert manifest["rankings_generated"] is False
+        assert manifest["model_calls"] == 0
+        assert entry["raw_response_path"] is None
