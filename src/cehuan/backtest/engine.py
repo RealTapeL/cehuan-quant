@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import subprocess
 import uuid
 import time
@@ -53,8 +52,8 @@ from cehuan.backtest.analytics import (
 from cehuan.backtest.execution_rules import (
     calculate_configured_fee_components,
     price_limit_block,
-    require_code_change_open_eligibility,
 )
+from cehuan.backtest.day_accounting import DailyAccountingContext, DailyAccountingEventProcessor
 from cehuan.backtest.event_scheduler import AccountingEventSchedule, SupportedAccountingEvent
 from cehuan.config import load_config
 from cehuan.data.canonical import BAR_COLUMNS, normalize_bar_frame, read_bars
@@ -898,224 +897,36 @@ def run_backtest(
         for day, group in identity_events.groupby("effective_date", sort=False)
     } if not identity_events.empty else {}
 
+    accounting_event_processor = DailyAccountingEventProcessor(DailyAccountingContext(
+        event_schedule=event_schedule,
+        action_events=action_events,
+        identity_events_by_date=identity_events_by_date,
+        ledger=execution_ledger,
+        holdings=holdings,
+        cost_basis_cny=cost_basis_cny,
+        holding_since=holding_since,
+        trades=trades,
+        pending_targets=pending_targets,
+        transition_signal_ready_index=transition_signal_ready_index,
+        last_prices=last_prices,
+        last_price_dates=last_price_dates,
+        last_price_sources=last_price_sources,
+        last_price_global_indices=last_price_global_indices,
+        active_distribution_claims=active_distribution_claims,
+        cash_value=lambda: cash,
+        sync_ledger_projection=sync_projection_from_ledger,
+        lookback_sessions=lookback,
+    ))
+
     for index, (date, start, end) in enumerate(zip(dates, day_starts, day_ends)):
         global_index = global_session_start + index
         day = data.iloc[start:end].set_index("symbol", drop=False)
         day_date = pd.Timestamp(date).strftime("%Y-%m-%d")
 
-        # Typed 1:1 code changes run at the new code's first effective
-        # session. They are ledger events, never fills or charged orders.
-        for event in event_schedule.code_changes.get(pd.Timestamp(date).date(), ()):
-            if execution_ledger is None:
-                raise ValueError("代码变更账务事件仅支持 ledger_v2")
-            old_symbol, new_symbol = event.old_symbol, event.new_symbol
-            new_row = day.loc[new_symbol] if new_symbol in day.index else None
-            if isinstance(new_row, pd.DataFrame):
-                raise ValueError(f"{day_date} {new_symbol} 的日线不唯一，不能执行身份迁移")
-            if new_row is None:
-                raise ValueError(f"{day_date} {new_symbol} 缺少代码变更生效日行情，不能验证身份迁移")
-            require_code_change_open_eligibility(new_row, day_date, new_symbol)
-            if old_symbol in day.index:
-                raise ValueError(f"{day_date} 旧代码 {old_symbol} 与新代码行情同时存在，身份事件需人工核验")
-            cash_before = cash
-            shares_before = holdings.get(old_symbol, 0)
-            basis_before = cost_basis_cny.get(old_symbol, 0.0)
-            trade_count_before = len(trades)
-            execution_ledger.apply_code_change(event, as_of=event.effective_date)
-            sync_projection_from_ledger()
-            if pending_targets is not None:
-                pending_targets.pop(old_symbol, None)
-                pending_targets.pop(new_symbol, None)
-            if shares_before:
-                transition_signal_ready_index[new_symbol] = global_index + lookback
-            last_prices.pop(old_symbol, None)
-            last_price_dates.pop(old_symbol, None)
-            last_price_sources.pop(old_symbol, None)
-            last_price_global_indices.pop(old_symbol, None)
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": event.event_id,
-                "event_type": "MIGRATE_POSITION" if shares_before else "NO_POSITION",
-                "old_symbol": old_symbol,
-                "new_symbol": new_symbol,
-                "share_ratio": "1:1",
-                "old_shares": shares_before,
-                "new_shares": shares_before,
-                "cost_basis_before_cny": basis_before,
-                "cost_basis_after_cny": basis_before,
-                "cash_before_cny": cash_before,
-                "cash_after_cny": cash,
-                "trade_count_before": trade_count_before,
-                "trade_count_after": len(trades),
-                "signal_policy": f"new code starts a fresh {lookback}-session momentum window",
-                "accounting_source": "typed_accounting_event_ledger_v2",
-            })
-
-        for event in event_schedule.distribution_effective.get(pd.Timestamp(date).date(), ()):
-            if execution_ledger is None:
-                raise ValueError("送转账务事件仅支持 ledger_v2")
-            execution_ledger.apply_share_distribution(event, as_of=event.effective_date)
-            sync_projection_from_ledger()
-            updated_claim = next(
-                (item for item in execution_ledger.claims if item.claim_id == f"distribution:{event.event_id}"),
-                None,
-            )
-            if updated_claim is not None and updated_claim.status == "DISTRIBUTION_PENDING_REGISTRATION":
-                active_distribution_claims[event.event_id] = event
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": event.event_id,
-                "event_type": "SHARE_DISTRIBUTION_EFFECTIVE",
-                "symbol": event.symbol,
-                "registration_date": event.registration_date.isoformat(),
-                "tradable_date": event.tradable_date.isoformat(),
-                "cash_delta_cny": 0,
-                "trade_or_commission_created": False,
-                "accounting_source": "typed_accounting_event_ledger_v2",
-            })
-
-        for event in event_schedule.distribution_registrations.get(pd.Timestamp(date).date(), ()):
-            if event.registration_date == event.effective_date:
-                continue
-            if execution_ledger is None:
-                raise ValueError("送转账务事件仅支持 ledger_v2")
-            claim = next((item for item in execution_ledger.claims if item.claim_id == f"distribution:{event.event_id}"), None)
-            if claim is None or claim.status == "CANCELLED":
-                continue
-            execution_ledger.register_share_distribution(event, as_of=event.registration_date)
-            active_distribution_claims.pop(event.event_id, None)
-            sync_projection_from_ledger()
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": event.event_id,
-                "event_type": "SHARE_DISTRIBUTION_REGISTRATION",
-                "symbol": event.symbol,
-                "registration_date": event.registration_date.isoformat(),
-                "tradable_date": event.tradable_date.isoformat(),
-                "cash_delta_cny": 0,
-                "trade_or_commission_created": False,
-                "accounting_source": "typed_accounting_event_ledger_v2",
-            })
-
-        for event in event_schedule.distribution_tradabilities.get(pd.Timestamp(date).date(), ()):
-            if execution_ledger is None:
-                raise ValueError("送转可流通阶段仅支持 ledger_v2")
-            claim = next(
-                (item for item in execution_ledger.claims if item.claim_id == f"distribution:{event.event_id}"),
-                None,
-            )
-            if claim is None or claim.status in {"CANCELLED", "DISTRIBUTION_NOT_YET_EFFECTIVE"}:
-                continue
-            execution_ledger.mark_share_distribution_tradable(event, as_of=event.tradable_date)
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": event.event_id,
-                "event_type": "SHARE_DISTRIBUTION_TRADABLE",
-                "symbol": event.symbol,
-                "tradable_date": event.tradable_date.isoformat(),
-                "accounting_source": "typed_accounting_event_ledger_v2",
-            })
-
-        for event in event_schedule.rights_registrations.get(pd.Timestamp(date).date(), ()):
-            if execution_ledger is None:
-                raise ValueError("配股股份登记仅支持 ledger_v2")
-            claim = next((item for item in execution_ledger.claims if item.claim_id == f"rights:{event.event_id}"), None)
-            if claim is None or claim.status in {"CANCELLED", "RIGHTS_DISPOSITION_REQUIRED"}:
-                continue
-            execution_ledger.allot_rights_shares(event, as_of=event.registration_date)
-            sync_projection_from_ledger()
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": event.event_id,
-                "event_type": "RIGHTS_SHARES_REGISTERED",
-                "symbol": event.symbol,
-                "registration_date": event.registration_date.isoformat(),
-                "tradable_date": event.tradable_date.isoformat(),
-                "accounting_source": "typed_accounting_event_ledger_v2",
-            })
-
-        for event in event_schedule.rights_tradabilities.get(pd.Timestamp(date).date(), ()):
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": event.event_id,
-                "event_type": "RIGHTS_SHARES_TRADABLE",
-                "symbol": event.symbol,
-                "tradable_date": event.tradable_date.isoformat(),
-                "accounting_source": "typed_accounting_event_ledger_v2",
-            })
-
-        # Older receivables are settled before the day's simulated orders.
-        for event in event_schedule.dividend_payments.get(pd.Timestamp(date).date(), ()):
-            receivable_id = f"dividend:{event.event_id}"
-            if execution_ledger is not None and event.payable_date != event.ex_date:
-                if any(item.receivable_id == receivable_id for item in execution_ledger.snapshot().receivables):
-                    execution_ledger.settle_receivable(receivable_id, settled_on=event.payable_date)
-                    sync_projection_from_ledger()
-
-        for action in action_events.to_dict(orient="records"):
-            old_symbol = str(action["old_symbol"])
-            if day_date > str(action["old_last_trade_date"]) and holdings.get(old_symbol, 0) > 0:
-                raise ValueError(
-                    f"正式/研究净值中止：{old_symbol} 在 {day_date} 仍有 {holdings[old_symbol]} 股，"
-                    f"涉及未完成公司行动 {action['event_id']}；个人最终获配数与可估值权益未核实，"
-                    "不得沿用旧股收盘价或按现金补尾继续计算"
-                )
-
-        # A confirmed code replacement transfers the position as a ledger event.
-        # It is deliberately excluded from `trades`: no cash, fee, or realized P&L.
-        for event in identity_events_by_date.get(day_date, []):
-            old_symbol = str(event["old_symbol"])
-            new_symbol = str(event["new_symbol"])
-            cash_before = cash
-            trade_count_before = len(trades)
-            new_row = day.loc[new_symbol] if new_symbol in day.index else None
-            if isinstance(new_row, pd.DataFrame):
-                raise ValueError(f"{day_date} {new_symbol} 的日线不唯一，不能执行身份迁移")
-            if new_row is None:
-                raise ValueError(f"{day_date} {new_symbol} 缺少代码变更生效日行情，不能验证身份迁移")
-            require_code_change_open_eligibility(new_row, day_date, new_symbol)
-            if old_symbol in day.index:
-                raise ValueError(f"{day_date} 旧代码 {old_symbol} 与新代码行情同时存在，身份事件需人工核验")
-
-            old_shares = int(holdings.pop(old_symbol, 0))
-            old_basis = float(cost_basis_cny.pop(old_symbol, 0.0))
-            old_holding_since = holding_since.pop(old_symbol, "")
-            ratio = float(event["share_ratio"])
-            raw_new_shares = old_shares * ratio
-            new_shares = int(round(raw_new_shares))
-            if not math.isclose(raw_new_shares, new_shares, rel_tol=0.0, abs_tol=1e-9):
-                raise ValueError(
-                    f"{day_date} {old_symbol}->{new_symbol} 转换后产生非整数股；需先实现公司行动尾差记账"
-                )
-            if new_shares:
-                holdings[new_symbol] = holdings.get(new_symbol, 0) + new_shares
-                cost_basis_cny[new_symbol] = cost_basis_cny.get(new_symbol, 0.0) + old_basis
-                existing_since = holding_since.get(new_symbol, "")
-                candidates = [value for value in (existing_since, old_holding_since) if value]
-                holding_since[new_symbol] = min(candidates) if candidates else day_date
-                transition_signal_ready_index[new_symbol] = global_index + lookback
-            last_prices.pop(old_symbol, None)
-            last_price_dates.pop(old_symbol, None)
-            last_price_sources.pop(old_symbol, None)
-            last_price_global_indices.pop(old_symbol, None)
-            security_events.append({
-                "trade_date": day_date,
-                "event_id": str(event["event_id"]),
-                "event_type": "MIGRATE_POSITION" if old_shares else "NO_POSITION",
-                "old_symbol": old_symbol,
-                "new_symbol": new_symbol,
-                "share_ratio": ratio,
-                "old_shares": old_shares,
-                "new_shares": new_shares,
-                "cost_basis_before_cny": old_basis,
-                "cost_basis_after_cny": cost_basis_cny.get(new_symbol, 0.0) if new_shares else 0.0,
-                "holding_since": holding_since.get(new_symbol, "") if new_shares else "",
-                "cash_before_cny": cash_before,
-                "cash_after_cny": cash,
-                "trade_count_before": trade_count_before,
-                "trade_count_after": len(trades),
-                "signal_policy": f"new code starts a fresh {lookback}-session momentum window",
-            })
+        # 账务事件先于当日订单，保持身份、权益和应收状态一致。
+        security_events.extend(accounting_event_processor.apply_session(
+            pd.Timestamp(date).date(), day, day_date, global_index,
+        ))
 
         if pending_targets is not None:
             estimate_equity = cash
