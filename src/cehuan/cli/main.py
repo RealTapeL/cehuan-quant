@@ -13,18 +13,15 @@ from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.baseline import register_baseline_commands
 from cehuan.cli.daily_research import register_daily_research_commands
 from cehuan.cli.lookback import register_lookback_commands
+from cehuan.cli.market_data import register_market_data_commands
 from cehuan.cli.plan import register_plan_command
 from cehuan.cli.research import register_research_commands
 from cehuan.cli.review import register_review_commands
 from cehuan.config import load_config
-from cehuan.data.akshare_adapter import make_akshare_provider
 from cehuan.data.baostock_adapter import BaoStockSession, create_baostock_snapshot
-from cehuan.data.canonical import read_bars, write_bars
+from cehuan.data.canonical import read_bars
 from cehuan.data.corporate_actions import DEFAULT_CORPORATE_ACTIONS
-from cehuan.data.quality import check_data_quality
 from cehuan.data.security_identity import read_security_identity_events, sha256_file
-from cehuan.data.pool import fetch_pool_daily
-from cehuan.data.security_master import apply_security_master
 from cehuan.data.universe_snapshot import (
     audit_baostock_universe_prices,
     create_baostock_universe_snapshot,
@@ -37,12 +34,6 @@ from cehuan.research.qlib_bridge import qlib_momentum_signals, qlib_static_loade
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-def _provider_for(config: dict[str, object], source: str | None):
-    """按显式来源或配置选择 AKShare 数据提供器。参数：config 为项目配置，source 可覆盖默认来源。返回：相应 provider 对象；配置值不等于数据覆盖已验证。"""
-    configured = str(config.get("data", {}).get("provider", "eastmoney"))
-    return make_akshare_provider(source or configured)
 
 
 def _configured_path(config: dict[str, object], key: str, argument: str | None) -> Path | None:
@@ -59,26 +50,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cehuan", description="策环：本地量化研究与人工审核工具")
     subs = parser.add_subparsers(dest="command", required=True)
 
-    fetch = subs.add_parser("fetch", help="通过 AKShare 获取单只 A 股日线并检查质量")
-    fetch.add_argument("--symbol", required=True)
-    fetch.add_argument("--start", required=True, help="YYYYMMDD")
-    fetch.add_argument("--end", required=True, help="YYYYMMDD")
-    fetch.add_argument("--name")
-    fetch.add_argument("--source", choices=("eastmoney", "tencent"), help="行情来源；默认读取配置")
-    fetch.add_argument("--max-age-days", type=int, help="可选的最大日历日滞后；未提供交易日历时仅作粗略检查")
-    fetch.add_argument("--calendar", help="可选交易日历 CSV，用于检查行情日期覆盖")
-    fetch.add_argument("--output")
-    fetch.add_argument("--security-master", help="带有效日期的证券状态 CSV")
-
-    fetch_pool = subs.add_parser("fetch-pool", help="按有限股票池 CSV 顺序获取完整日线；失败时不保存部分结果")
-    fetch_pool.add_argument("--universe", required=True, help="包含 symbol/name 列的 CSV")
-    fetch_pool.add_argument("--start", required=True, help="YYYYMMDD")
-    fetch_pool.add_argument("--end", required=True, help="YYYYMMDD")
-    fetch_pool.add_argument("--security-master")
-    fetch_pool.add_argument("--source", choices=("eastmoney", "tencent"), help="行情来源；默认读取配置")
-    fetch_pool.add_argument("--max-age-days", type=int, help="可选的最大日历日滞后；未提供交易日历时仅作粗略检查")
-    fetch_pool.add_argument("--calendar", help="可选交易日历 CSV，用于检查行情日期覆盖")
-    fetch_pool.add_argument("--output", default="data/private/raw/pool_daily.csv")
+    register_market_data_commands(subs.add_parser)
 
     snapshot = subs.add_parser("snapshot", help="获取带原始响应和哈希清单的 BaoStock 私有数据快照")
     symbol_source = snapshot.add_mutually_exclusive_group(required=True)
@@ -128,11 +100,6 @@ def _parser() -> argparse.ArgumentParser:
     universe_symbols.add_argument("--universe", required=True, help="已封存快照或全部日期均已验证的 partial 路径")
     universe_symbols.add_argument("--output", required=True, help="输出包含 symbol 列的私有 CSV")
 
-    quality = subs.add_parser("quality", help="检查规范化日线 CSV")
-    quality.add_argument("--data", required=True)
-    quality.add_argument("--max-age-days", type=int, help="可选的最大日历日滞后；未提供交易日历时仅作粗略检查")
-    quality.add_argument("--calendar", help="交易日历 CSV，用于检查行情日期覆盖")
-
     register_backtest_command(subs.add_parser)
 
     universe_audit = subs.add_parser("universe-audit", help="核对每日股票池、行情覆盖、停牌状态差异和退市样本覆盖")
@@ -179,47 +146,6 @@ def main(argv: list[str] | None = None) -> int:
         handler = getattr(args, "command_handler", None)
         if handler is not None:
             return handler(args, REPO_ROOT)
-
-        if args.command == "fetch":
-            config = load_config()
-            bars = _provider_for(config, args.source).fetch_daily(args.symbol, args.start, args.end, name=args.name)
-            if args.security_master:
-                bars = apply_security_master(bars, pd.read_csv(args.security_master))
-            quality = check_data_quality(
-                bars,
-                max_age_days=args.max_age_days,
-                large_change_warning=float(config["data"]["large_daily_price_change_warning"]),
-                calendar=pd.read_csv(args.calendar, dtype=str) if args.calendar else None,
-            )
-            output = Path(args.output) if args.output else REPO_ROOT / "data" / "private" / "raw" / f"{args.symbol}_daily.csv"
-            write_bars(bars, output)
-            print(json.dumps({"saved_to": str(output), "quality": quality}, ensure_ascii=False, indent=2))
-            return 0 if quality["healthy"] else 2
-
-        if args.command == "fetch-pool":
-            config = load_config()
-            universe = pd.read_csv(args.universe, dtype={"symbol": str})
-            bars = fetch_pool_daily(
-                _provider_for(config, args.source), universe, args.start, args.end,
-                max_symbols=int(config["data"].get("max_symbols_per_fetch", 50)),
-                delay_seconds=float(config["data"].get("request_delay_seconds", 0.25)),
-            )
-            if args.security_master:
-                bars = apply_security_master(bars, pd.read_csv(args.security_master))
-            quality = check_data_quality(
-                bars,
-                max_age_days=args.max_age_days,
-                large_change_warning=float(config["data"]["large_daily_price_change_warning"]),
-                calendar=pd.read_csv(args.calendar, dtype=str) if args.calendar else None,
-            )
-            if not quality["healthy"]:
-                raise ValueError("股票池数据质量检查未通过：" + "；".join(quality["errors"]))
-            output = Path(args.output)
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            write_bars(bars, output)
-            print(json.dumps({"saved_to": str(output), "quality": quality}, ensure_ascii=False, indent=2))
-            return 0
 
         if args.command == "snapshot":
             if args.symbols:
@@ -409,17 +335,6 @@ def main(argv: list[str] | None = None) -> int:
             result = audit_unknown_security_types(universe_path, bars_path, output_path)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["classification_partition_balances"] else 2
-
-        if args.command == "quality":
-            config = load_config()
-            quality = check_data_quality(
-                read_bars(args.data),
-                max_age_days=args.max_age_days,
-                large_change_warning=float(config["data"]["large_daily_price_change_warning"]),
-                calendar=pd.read_csv(args.calendar, dtype=str) if args.calendar else None,
-            )
-            print(json.dumps(quality, ensure_ascii=False, indent=2))
-            return 0 if quality["healthy"] else 2
 
         if args.command == "qlib-check":
             result = qlib_static_loader_check(read_bars(args.data), REPO_ROOT / args.output)
