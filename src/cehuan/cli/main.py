@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import pandas as pd
 
 from cehuan.cli.backtest import register_backtest_command
+from cehuan.cli.baseline import register_baseline_commands
 from cehuan.cli.daily_research import register_daily_research_commands
 from cehuan.cli.lookback import register_lookback_commands
 from cehuan.cli.plan import register_plan_command
@@ -37,11 +38,6 @@ from cehuan.data.universe_snapshot import (
 from cehuan.data.universe_import import import_historical_universe_csv
 from cehuan.data.unknown_types import audit_unknown_security_types
 from cehuan.research.qlib_bridge import qlib_momentum_signals, qlib_static_loader_check
-from cehuan.research.baseline_diagnostics import run_baseline_sensitivity
-from cehuan.research.baseline_readiness import (
-    build_baseline_readiness,
-    readiness_input_hashes,
-)
 from cehuan.review.reconcile import (
     compare_plan_revisions,
     compare_plan_and_fills,
@@ -172,33 +168,7 @@ def _parser() -> argparse.ArgumentParser:
     unknown_types.add_argument("--bars", required=True, help="规范日线 CSV，仅用于报告行情行覆盖观察")
     unknown_types.add_argument("--output", required=True, help="CSV 复核登记表；复跑会保留已有人工分类")
 
-    readiness = subs.add_parser("baseline-readiness", help="审计正式历史基线的输入完整性并生成散列绑定报告；不运行回测")
-    readiness.add_argument("--data", required=True, help="经过点时过滤的规范 bars.csv")
-    readiness.add_argument("--universe", required=True, help="包含 manifest.json 和 securities_by_date.csv 的快照目录")
-    readiness.add_argument("--point-in-time-quality", required=True)
-    readiness.add_argument("--identity-events", required=True)
-    readiness.add_argument("--out-date-evidence", required=True)
-    readiness.add_argument("--unknown-type-review", required=True)
-    readiness.add_argument("--unknown-type-summary", help="默认读取 --unknown-type-review.csv.summary.json")
-    readiness.add_argument("--unknown-type-bars", required=True)
-    readiness.add_argument("--corporate-actions", required=True)
-    readiness.add_argument("--corporate-action-coverage", required=True)
-    readiness.add_argument("--market-rules", required=True)
-    readiness.add_argument("--fees", required=True)
-    readiness.add_argument("--benchmark-data", required=True)
-    readiness.add_argument("--config")
-    readiness.add_argument("--start", required=True, help="评价窗口开始日期 YYYY-MM-DD")
-    readiness.add_argument("--end", required=True, help="评价窗口结束日期 YYYY-MM-DD")
-    readiness.add_argument("--output", required=True, help="私有 baseline_readiness.json 输出路径")
-
-    diagnostics = subs.add_parser("baseline-diagnostics", help="按日期股票池运行冻结基线及单假设敏感性对照")
-    diagnostics.add_argument("--data", required=True, help="规范 bars.csv")
-    diagnostics.add_argument("--universe", required=True, help="股票池快照目录或 securities_by_date.csv")
-    diagnostics.add_argument("--benchmark-data", required=True, help="独立基准规范日线 CSV")
-    diagnostics.add_argument("--cash", type=float, required=True, help="研究演示资金，不是账户资金")
-    diagnostics.add_argument("--config", help="策略配置；默认使用冻结的 configs/default.toml")
-    diagnostics.add_argument("--output", help="私有结果目录；默认创建带时间戳的 outputs 子目录")
-    diagnostics.add_argument("--diagnostic", action="store_true", help="确认本命令只运行非正式敏感性诊断")
+    register_baseline_commands(subs.add_parser)
 
     register_plan_command(subs.add_parser)
 
@@ -478,120 +448,6 @@ def main(argv: list[str] | None = None) -> int:
             result = audit_unknown_security_types(universe_path, bars_path, output_path)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["classification_partition_balances"] else 2
-
-        if args.command == "baseline-readiness":
-            def repo_path(value: str) -> Path:
-                """将 CLI 路径解析为绝对路径或仓库根目录下的路径。参数：value 为参数文本。返回：Path；相对路径保留既定仓库语义。"""
-                path = Path(value).expanduser()
-                return path if path.is_absolute() else REPO_ROOT / path
-
-            data_path = repo_path(args.data)
-            universe_path = repo_path(args.universe)
-            quality_path = repo_path(args.point_in_time_quality)
-            identity_path = repo_path(args.identity_events)
-            out_date_path = repo_path(args.out_date_evidence)
-            unknown_review_path = repo_path(args.unknown_type_review)
-            unknown_summary_path = (
-                repo_path(args.unknown_type_summary)
-                if args.unknown_type_summary
-                else unknown_review_path.with_suffix(unknown_review_path.suffix + ".summary.json")
-            )
-            unknown_bars_path = repo_path(args.unknown_type_bars)
-            actions_path = repo_path(args.corporate_actions)
-            action_coverage_path = repo_path(args.corporate_action_coverage)
-            rules_path = repo_path(args.market_rules)
-            fees_path = repo_path(args.fees)
-            benchmark_path = repo_path(args.benchmark_data)
-            config_path = repo_path(args.config) if args.config else REPO_ROOT / "configs" / "default.toml"
-            output_path = repo_path(args.output)
-            paths = (
-                data_path, universe_path, quality_path, identity_path, out_date_path,
-                unknown_review_path, unknown_summary_path, unknown_bars_path, actions_path,
-                action_coverage_path, rules_path, fees_path, benchmark_path, config_path,
-            )
-            absent = [str(path) for path in paths if not path.exists()]
-            if absent:
-                raise FileNotFoundError("正式基线审计输入不存在：" + ", ".join(absent))
-            hashes = readiness_input_hashes(
-                data=data_path,
-                point_in_time_quality=quality_path,
-                universe=universe_path,
-                identity_events=identity_path,
-                out_date_evidence=out_date_path,
-                unknown_type_review=unknown_review_path,
-                unknown_type_summary=unknown_summary_path,
-                unknown_type_bars=unknown_bars_path,
-                corporate_actions=actions_path,
-                corporate_action_coverage=action_coverage_path,
-                market_rules=rules_path,
-                fees=fees_path,
-                benchmark=benchmark_path,
-                config=config_path,
-            )
-            report = build_baseline_readiness(
-                data=read_bars(data_path),
-                input_hashes=hashes,
-                universe=universe_path,
-                identity_events_path=identity_path,
-                out_date_evidence_path=out_date_path,
-                unknown_type_review_path=unknown_review_path,
-                unknown_type_summary_path=unknown_summary_path,
-                unknown_type_bars_path=unknown_bars_path,
-                point_in_time_quality_path=quality_path,
-                corporate_actions_path=actions_path,
-                corporate_action_coverage_path=action_coverage_path,
-                market_rules_path=rules_path,
-                fees_path=fees_path,
-                benchmark=read_bars(benchmark_path),
-                evaluation_start=args.start,
-                evaluation_end=args.end,
-            )
-            _write_json(report, output_path)
-            print(json.dumps({
-                "readiness_report": str(output_path),
-                "decision": report["decision"],
-                "blockers": report["blockers"],
-                "report_sha256": report["report_sha256"],
-            }, ensure_ascii=False, indent=2))
-            return 0 if report["ready"] else 2
-
-        if args.command == "baseline-diagnostics":
-            data_path = Path(args.data)
-            universe_path = Path(args.universe)
-            benchmark_path = Path(args.benchmark_data)
-            output = Path(args.output) if args.output else Path(
-                "outputs"
-            ) / "baseline-diagnostics" / f"chq-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
-            if not data_path.is_absolute():
-                data_path = REPO_ROOT / data_path
-            if not universe_path.is_absolute():
-                universe_path = REPO_ROOT / universe_path
-            if universe_path.is_dir():
-                universe_path = universe_path / "securities_by_date.csv"
-            if not benchmark_path.is_absolute():
-                benchmark_path = REPO_ROOT / benchmark_path
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            config = load_config(args.config)
-            if not args.diagnostic:
-                raise ValueError(
-                    "baseline-diagnostics 只运行含规则回退的研究敏感性场景；请显式附加 --diagnostic，"
-                    "不得将其结果称为正式基线"
-                )
-            identity_path = _configured_path(config, "security_identity_events_file", None)
-            identity_events = read_security_identity_events(identity_path) if identity_path else None
-            result = run_baseline_sensitivity(
-                bars=read_bars(data_path),
-                membership=pd.read_csv(universe_path, dtype=str, keep_default_na=False),
-                benchmark=read_bars(benchmark_path),
-                initial_cash_cny=args.cash,
-                frozen_config=config,
-                output_dir=output,
-                security_identity_events=identity_events,
-                diagnostic=True,
-            )
-            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-            return 0
 
         if args.command == "quality":
             config = load_config()
