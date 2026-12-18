@@ -29,7 +29,6 @@ from cehuan.accounting import (
     FeeItem,
     LedgerSnapshot,
     PortfolioLedger,
-    PriceMark,
     RightsOfferingDecision,
     RightsOfferingEvent,
     ShareDistributionEvent,
@@ -56,6 +55,7 @@ from cehuan.backtest.execution_rules import (
 from cehuan.backtest.day_accounting import DailyAccountingContext, DailyAccountingEventProcessor
 from cehuan.backtest.execution import TargetExecutionContext, execute_target_weights
 from cehuan.backtest.target_generation import build_ranked_target_update
+from cehuan.backtest.valuation import value_portfolio_at_close
 from cehuan.backtest.event_scheduler import AccountingEventSchedule, SupportedAccountingEvent
 from cehuan.config import load_config
 from cehuan.data.canonical import BAR_COLUMNS, normalize_bar_frame, read_bars
@@ -1048,45 +1048,25 @@ def run_backtest(
                     )
             sync_projection_from_ledger()
 
-        for symbol in holdings:
-            row = day.loc[symbol] if symbol in day.index else None
-            if row is not None and pd.notna(row["close"]) and float(row["close"]) > 0:
-                last_prices[symbol] = float(row["close"])
-                last_price_dates[symbol] = day_date
-                last_price_sources[symbol] = str(row.get("data_source", "normalized_input_bars"))
-                last_price_global_indices[symbol] = global_index
-        if execution_ledger is None:
-            equity = cash + sum(shares * last_prices.get(symbol, 0.0) for symbol, shares in holdings.items())
-        else:
-            prices: dict[str, PriceMark] = {}
-            for symbol in {lot.symbol for lot in execution_ledger.positions}:
-                if symbol not in last_prices or symbol not in last_price_dates:
-                    continue
-                quote_date = last_price_dates[symbol]
-                prices[symbol] = PriceMark(
-                    price_cny=Decimal(str(last_prices[symbol])),
-                    price_date=quote_date,
-                    source=last_price_sources.get(symbol, "normalized_input_bars"),
-                    age_sessions=max(0, global_index - last_price_global_indices.get(symbol, global_index)),
-                )
-            nav = execution_ledger.mark_to_market(
-                day_date,
-                prices,
-                max_stale_age_sessions=max_stale_price_age,
-            )
-            if nav.status == "UNVALUED" or nav.nav_cny is None:
-                raise ValueError(
-                    f"ledger_v2 在 {day_date} 无法计算可信 NAV：" + "；".join(nav.reasons)
-                )
-            equity = float(nav.nav_cny)
-            sync_projection_from_ledger()
-            tax_review_status = nav.status
-            tax_scope = nav.valuation_tax_scope
-            unresolved_dividend_tax_count = nav.unresolved_dividend_tax_count
-        if execution_ledger is None:
-            tax_review_status = "NOT_APPLICABLE"
-            tax_scope = "NOT_APPLICABLE"
-            unresolved_dividend_tax_count = 0
+        valuation = value_portfolio_at_close(
+            day,
+            day_date,
+            global_index,
+            cash,
+            holdings,
+            last_prices,
+            last_price_dates,
+            last_price_sources,
+            last_price_global_indices,
+            execution_ledger,
+            max_stale_price_age,
+            sync_projection_from_ledger,
+        )
+        cash = valuation.cash_cny
+        equity = valuation.equity_cny
+        tax_review_status = valuation.tax_review_status
+        tax_scope = valuation.valuation_tax_scope
+        unresolved_dividend_tax_count = valuation.unresolved_dividend_tax_count
         equity_rows.append({
             "trade_date": day_date,
             "equity_cny": equity,
