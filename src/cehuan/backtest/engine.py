@@ -50,6 +50,11 @@ from cehuan.backtest.analytics import (
     calculate_backtest_metrics,
     evaluate_chronological_periods,
 )
+from cehuan.backtest.execution_rules import (
+    calculate_configured_fee_components,
+    price_limit_block,
+    require_code_change_open_eligibility,
+)
 from cehuan.backtest.event_scheduler import AccountingEventSchedule, SupportedAccountingEvent
 from cehuan.config import load_config
 from cehuan.data.canonical import BAR_COLUMNS, normalize_bar_frame, read_bars
@@ -143,68 +148,6 @@ def _accounting_price_evidence_sha256(symbol: str, trade_date: str, row: pd.Seri
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-
-
-def _fees(notional: float, side: str, costs: dict[str, Any]) -> float:
-    """按费用配置汇总指定成交额和方向的各项费用。"""
-    return sum(_fee_components(notional, side, costs).values())
-
-
-def _fee_components(notional: float, side: str, costs: dict[str, Any]) -> dict[str, float]:
-    """拆分计算佣金、卖出印花税和过户费，费率来自传入配置。"""
-    commission = max(
-        float(costs.get("minimum_commission_cny", 0.0)),
-        notional * float(costs.get("commission_rate", 0.0)),
-    )
-    stamp = notional * float(costs.get("stamp_duty_sell_rate", 0.0)) if side == "SELL" else 0.0
-    transfer = notional * float(costs.get("transfer_fee_rate", 0.0))
-    return {
-        "commission_cny": commission,
-        "stamp_duty_cny": stamp,
-        "transfer_fee_cny": transfer,
-    }
-
-
-def _price_limit_block(
-    row: pd.Series,
-    previous_close: float | None,
-    side: str,
-    market: dict[str, Any],
-    *,
-    require_quote_bounds: bool = False,
-) -> str | None:
-    """用前收盘、开盘价和适用涨跌幅阈值判断保守的价格限制阻断。"""
-    if previous_close is None or pd.isna(previous_close) or not math.isfinite(float(previous_close)) or float(previous_close) <= 0:
-        if require_quote_bounds:
-            return "计算价格约束缺少有效前收盘，按保守规则阻断"
-        return None
-    previous_close = float(previous_close)
-    has_limit = row.get("has_price_limit", pd.NA)
-    if pd.isna(has_limit):
-        has_limit = bool(market.get("assume_price_limit_applies_when_unknown", True))
-    if not bool(has_limit):
-        if require_quote_bounds:
-            return "当日无涨跌幅限制，但缺少适用的开盘报价边界数据，按保守规则阻断"
-        return None
-    pct_value = row.get("price_limit_pct", pd.NA)
-    limit_pct = float(pct_value) if not pd.isna(pct_value) else float(market["default_price_limit_pct"])
-    tick = float(market.get("price_tick_cny", 0.01))
-    if side == "BUY" and float(row["open"]) >= previous_close * (1.0 + limit_pct) - tick / 2:
-        return "开盘价触及配置涨停阈值，按保守规则不模拟买入"
-    if side == "SELL" and float(row["open"]) <= previous_close * (1.0 - limit_pct) + tick / 2:
-        return "开盘价触及配置跌停阈值，按保守规则不模拟卖出"
-    return None
-
-
-def _require_code_change_open_eligibility(row: pd.Series, day_date: str, symbol: str) -> None:
-    """仅检查模拟开盘时可用的代码变更条件；完整 OHLC 完整性由其他审计负责。"""
-    open_value = row.get("open")
-    if pd.isna(open_value) or not math.isfinite(float(open_value)) or float(open_value) <= 0:
-        raise ValueError(f"{day_date} {symbol} 生效日开盘价无效，不能迁移持仓")
-    if pd.isna(row.get("is_suspended")) or bool(row["is_suspended"]):
-        raise ValueError(f"{day_date} {symbol} 生效日停牌状态未知或为停牌，不能迁移持仓")
-    if pd.isna(row.get("is_listed")) or not bool(row["is_listed"]):
-        raise ValueError(f"{day_date} {symbol} 生效日上市状态未知或未上市，不能迁移持仓")
 
 
 def run_backtest(
@@ -971,7 +914,7 @@ def run_backtest(
                 raise ValueError(f"{day_date} {new_symbol} 的日线不唯一，不能执行身份迁移")
             if new_row is None:
                 raise ValueError(f"{day_date} {new_symbol} 缺少代码变更生效日行情，不能验证身份迁移")
-            _require_code_change_open_eligibility(new_row, day_date, new_symbol)
+            require_code_change_open_eligibility(new_row, day_date, new_symbol)
             if old_symbol in day.index:
                 raise ValueError(f"{day_date} 旧代码 {old_symbol} 与新代码行情同时存在，身份事件需人工核验")
             cash_before = cash
@@ -1130,7 +1073,7 @@ def run_backtest(
                 raise ValueError(f"{day_date} {new_symbol} 的日线不唯一，不能执行身份迁移")
             if new_row is None:
                 raise ValueError(f"{day_date} {new_symbol} 缺少代码变更生效日行情，不能验证身份迁移")
-            _require_code_change_open_eligibility(new_row, day_date, new_symbol)
+            require_code_change_open_eligibility(new_row, day_date, new_symbol)
             if old_symbol in day.index:
                 raise ValueError(f"{day_date} 旧代码 {old_symbol} 与新代码行情同时存在，身份事件需人工核验")
 
@@ -1237,7 +1180,7 @@ def run_backtest(
                 if not eligible:
                     blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "SELL", "quantity": quantity, "reason": reason})
                     continue
-                limit_reason = _price_limit_block(
+                limit_reason = price_limit_block(
                     row, row.get("previous_close"), "SELL", market,
                     require_quote_bounds=use_effective_schedules,
                 )
@@ -1250,7 +1193,7 @@ def run_backtest(
                 fee_row = scheduled_fees_by_date.get(day_date)
                 fee_components = (
                     scheduled_fee_components(notional, "SELL", fee_row)
-                    if fee_row is not None else _fee_components(notional, "SELL", costs)
+                    if fee_row is not None else calculate_configured_fee_components(notional, "SELL", costs)
                 )
                 fees = sum(fee_components.values())
                 acquisition_date = holding_since.get(symbol, "")
@@ -1319,7 +1262,7 @@ def run_backtest(
                 if not eligible:
                     blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "BUY", "quantity": quantity, "reason": reason})
                     continue
-                limit_reason = _price_limit_block(
+                limit_reason = price_limit_block(
                     row, row.get("previous_close"), "BUY", market,
                     require_quote_bounds=use_effective_schedules,
                 )
@@ -1333,7 +1276,7 @@ def run_backtest(
                     fee_row = scheduled_fees_by_date.get(day_date)
                     fee_components = (
                         scheduled_fee_components(notional, "BUY", fee_row)
-                        if fee_row is not None else _fee_components(notional, "BUY", costs)
+                        if fee_row is not None else calculate_configured_fee_components(notional, "BUY", costs)
                     )
                     fees = sum(fee_components.values())
                     if execution_ledger is None:
@@ -1353,7 +1296,7 @@ def run_backtest(
                 fee_row = scheduled_fees_by_date.get(day_date)
                 fee_components = (
                     scheduled_fee_components(notional, "BUY", fee_row)
-                    if fee_row is not None else _fee_components(notional, "BUY", costs)
+                    if fee_row is not None else calculate_configured_fee_components(notional, "BUY", costs)
                 )
                 fees = sum(fee_components.values())
                 if execution_ledger is None:

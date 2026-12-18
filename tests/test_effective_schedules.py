@@ -14,7 +14,7 @@ import pytest
 
 from cehuan.backtest.engine import run_backtest, _accounting_price_evidence_sha256
 from cehuan.backtest.cli_inputs import prepare_backtest_inputs
-from cehuan.backtest.engine import _require_code_change_open_eligibility
+from cehuan.backtest.execution_rules import require_code_change_open_eligibility
 from cehuan.backtest.checkpoint import backtest_checkpoint_from_dict, read_backtest_checkpoint
 from cehuan.backtest.event_scheduler import AccountingEventSchedule
 from cehuan.accounting import (
@@ -1729,11 +1729,11 @@ def test_code_change_open_decision_uses_open_and_point_in_time_status_only():
         "is_suspended": False,
     })
 
-    _require_code_change_open_eligibility(row, "2025-01-02", "SZ000003")
+    require_code_change_open_eligibility(row, "2025-01-02", "SZ000003")
 
     row["is_suspended"] = pd.NA
     with pytest.raises(ValueError, match="停牌状态未知"):
-        _require_code_change_open_eligibility(row, "2025-01-02", "SZ000003")
+        require_code_change_open_eligibility(row, "2025-01-02", "SZ000003")
 
 
 def test_ledger_v2_execution_consumes_reviewed_rule_and_fee_schedule():
