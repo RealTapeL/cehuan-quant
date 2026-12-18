@@ -6,8 +6,6 @@ import json
 import sys
 from pathlib import Path
 
-import pandas as pd
-
 from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.baseline import register_baseline_commands
 from cehuan.cli.baostock_capture import register_baostock_capture_commands
@@ -17,29 +15,14 @@ from cehuan.cli.market_data import register_market_data_commands
 from cehuan.cli.plan import register_plan_command
 from cehuan.cli.research import register_research_commands
 from cehuan.cli.review import register_review_commands
-from cehuan.config import load_config
+from cehuan.cli.universe import register_universe_commands
 from cehuan.data.canonical import read_bars
 from cehuan.data.corporate_actions import DEFAULT_CORPORATE_ACTIONS
-from cehuan.data.security_identity import read_security_identity_events, sha256_file
-from cehuan.data.universe_snapshot import (
-    audit_baostock_universe_prices,
-    export_baostock_universe_symbol_union,
-)
-from cehuan.data.universe_import import import_historical_universe_csv
-from cehuan.data.unknown_types import audit_unknown_security_types
+from cehuan.config import load_config
 from cehuan.research.qlib_bridge import qlib_momentum_signals, qlib_static_loader_check
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-def _configured_path(config: dict[str, object], key: str, argument: str | None) -> Path | None:
-    """从命令行参数或配置中解析可选路径。参数：config 为配置字典，key 为数据路径键，argument 为可选显式参数。返回：绝对/仓库相对 Path；未提供时返回 None。"""
-    value = argument or config.get("data", {}).get(key)
-    if not value:
-        return None
-    path = Path(str(value)).expanduser()
-    return path if path.is_absolute() else REPO_ROOT / path
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -51,32 +34,9 @@ def _parser() -> argparse.ArgumentParser:
 
     register_baostock_capture_commands(subs.add_parser)
 
-    universe_import = subs.add_parser(
-        "universe-import", help="导入带逐日来源日期的外部历史股票池 CSV，不使用当前名单回填历史",
-    )
-    universe_import.add_argument("--input", required=True, help="历史成员 CSV；字段见 docs/data-contract.md")
-    universe_import.add_argument("--snapshot-id", required=True)
-    universe_import.add_argument("--output", default="data/private/universes")
-
-    universe_symbols = subs.add_parser(
-        "universe-symbols", help="从完成验证的历史股票池导出实际出现过的 type=1 证券并集",
-    )
-    universe_symbols.add_argument("--universe", required=True, help="已封存快照或全部日期均已验证的 partial 路径")
-    universe_symbols.add_argument("--output", required=True, help="输出包含 symbol 列的私有 CSV")
+    register_universe_commands(subs.add_parser)
 
     register_backtest_command(subs.add_parser)
-
-    universe_audit = subs.add_parser("universe-audit", help="核对每日股票池、行情覆盖、停牌状态差异和退市样本覆盖")
-    universe_audit.add_argument("--universe", required=True, help="包含 manifest.json 与 securities_by_date.csv 的股票池快照目录")
-    universe_audit.add_argument("--bars", required=True, help="规范 bars.csv")
-    universe_audit.add_argument("--identity-events", help="证券身份变更事件 CSV；默认读取配置")
-    universe_audit.add_argument("--out-date-evidence", help="逐条退市边界独立证据 CSV；默认读取配置")
-    universe_audit.add_argument("--output", default="outputs/universe-audit", help="私有审计结果目录")
-
-    unknown_types = subs.add_parser("universe-unknown-types", help="按证券代码汇总 UNKNOWN_TYPE 成员与行情窗口；不自动推断证券类型")
-    unknown_types.add_argument("--universe", required=True, help="股票池快照目录或 securities_by_date.csv")
-    unknown_types.add_argument("--bars", required=True, help="规范日线 CSV，仅用于报告行情行覆盖观察")
-    unknown_types.add_argument("--output", required=True, help="CSV 复核登记表；复跑会保留已有人工分类")
 
     register_baseline_commands(subs.add_parser)
 
@@ -110,67 +70,6 @@ def main(argv: list[str] | None = None) -> int:
         handler = getattr(args, "command_handler", None)
         if handler is not None:
             return handler(args, REPO_ROOT)
-
-        if args.command == "universe-import":
-            source = Path(args.input)
-            output = Path(args.output)
-            if not source.is_absolute():
-                source = REPO_ROOT / source
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            result = import_historical_universe_csv(source, output, args.snapshot_id)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-
-        if args.command == "universe-symbols":
-            universe = Path(args.universe)
-            output = Path(args.output)
-            if not universe.is_absolute():
-                universe = REPO_ROOT / universe
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            result = export_baostock_universe_symbol_union(universe, output)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-
-        if args.command == "universe-audit":
-            config = load_config()
-            universe = Path(args.universe)
-            bars = Path(args.bars)
-            output = Path(args.output)
-            if not universe.is_absolute():
-                universe = REPO_ROOT / universe
-            if not bars.is_absolute():
-                bars = REPO_ROOT / bars
-            if not output.is_absolute():
-                output = REPO_ROOT / output
-            identity_path = _configured_path(config, "security_identity_events_file", args.identity_events)
-            out_date_path = _configured_path(config, "out_date_evidence_file", args.out_date_evidence)
-            identity_events = read_security_identity_events(identity_path) if identity_path else None
-            result = audit_baostock_universe_prices(
-                universe,
-                bars,
-                output,
-                security_identity_events=identity_events,
-                security_identity_events_sha256=sha256_file(identity_path) if identity_path else None,
-                out_date_evidence_path=out_date_path,
-            )
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0 if result["healthy"] else 2
-
-        if args.command == "universe-unknown-types":
-            universe_path = Path(args.universe).expanduser()
-            bars_path = Path(args.bars).expanduser()
-            output_path = Path(args.output).expanduser()
-            if not universe_path.is_absolute():
-                universe_path = REPO_ROOT / universe_path
-            if not bars_path.is_absolute():
-                bars_path = REPO_ROOT / bars_path
-            if not output_path.is_absolute():
-                output_path = REPO_ROOT / output_path
-            result = audit_unknown_security_types(universe_path, bars_path, output_path)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0 if result["classification_partition_balances"] else 2
 
         if args.command == "qlib-check":
             result = qlib_static_loader_check(read_bars(args.data), REPO_ROOT / args.output)
