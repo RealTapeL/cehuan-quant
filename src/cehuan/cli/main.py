@@ -17,6 +17,7 @@ import pandas as pd
 from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.daily_research import register_daily_research_commands
 from cehuan.cli.plan import register_plan_command
+from cehuan.cli.research import register_research_commands
 from cehuan.config import load_config
 from cehuan.data.akshare_adapter import make_akshare_provider
 from cehuan.data.baostock_adapter import BaoStockSession, create_baostock_snapshot
@@ -36,9 +37,6 @@ from cehuan.data.universe_import import import_historical_universe_csv
 from cehuan.data.unknown_types import audit_unknown_security_types
 from cehuan.research.qlib_bridge import qlib_momentum_signals, qlib_static_loader_check
 from cehuan.research.baseline_diagnostics import run_baseline_sensitivity
-from cehuan.research.research_cycle import run_research_cycle
-from cehuan.research.real_summary_research import run_real_summary_research
-from cehuan.research.paper_ranking_review import run_paper_ranking_review
 from cehuan.research.lookback_pair import create_lookback_pair_ranking
 from cehuan.research.lookback_pair_capture import capture_lookback_pair_inputs
 from cehuan.research.baseline_readiness import (
@@ -205,41 +203,7 @@ def _parser() -> argparse.ArgumentParser:
 
     register_plan_command(subs.add_parser)
 
-    research_cycle = subs.add_parser(
-        "research-cycle", help="运行结构化研究 Agent、受控合成对照、合成复盘和下一轮假设",
-    )
-    research_cycle.add_argument("--objective", required=True, help="本周期研究目标，不要包含账户凭据或原始账户记录")
-    research_cycle.add_argument("--output", default="outputs/research-cycles", help="私有研究产物根目录")
-    research_cycle.add_argument("--scenario", choices=[
-        "partial_fill", "no_fill", "duplicate_import", "partial_fill_cancelled", "modified_plan", "missing_positions",
-    ], default="partial_fill")
-    research_cycle.add_argument("--agent-config", help="研究 Agent 模型与预算配置 TOML")
-    research_cycle.add_argument("--model-mode", choices=["auto", "stub", "llm"], help="覆盖模型模式；auto 仅在凭据齐全时调用配置模型")
-
-    real_summary_research = subs.add_parser(
-        "real-summary-research",
-        help="从已有 BaoStock 审计摘要生成一份真实行情研究假设；只允许显式 LLM 模式，不运行回测",
-    )
-    real_summary_research.add_argument(
-        "--model-mode", choices=["llm"], default="llm", help="真实摘要研究要求显式 LLM 模式，不会回退 stub",
-    )
-    real_summary_research.add_argument(
-        "--output", default="outputs/real-market-research", help="Git 忽略的私有研究产物根目录",
-    )
-    real_summary_research.add_argument(
-        "--summary", help="可选：复用已冻结的 outputs/market_summary.json，并复核其全部来源哈希",
-    )
-    real_summary_research.add_argument("--agent-config", help="研究 Agent 模型与预算配置 TOML")
-
-    paper_review = subs.add_parser(
-        "paper-ranking-review",
-        help="复核已封存纸面排名并生成每日中文报告；仅显式 LLM，不抓行情或重跑排名",
-    )
-    paper_review.add_argument("--ranking-dir", required=True, help="已封存 FORWARD_PAPER 排名目录")
-    paper_review.add_argument("--capture-manifest", help="对应输入抓取清单；默认读取排名运行清单记录的路径")
-    paper_review.add_argument("--output", default="outputs/paper-ranking-reviews", help="Git 忽略的独立复盘产物根目录")
-    paper_review.add_argument("--agent-config", help="研究 Agent 模型与预算配置 TOML")
-    paper_review.add_argument("--model-mode", choices=["llm"], required=True, help="必须显式指定 llm；不会回退 stub")
+    register_research_commands(subs.add_parser)
 
     register_daily_research_commands(subs.add_parser)
 
@@ -674,86 +638,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(quality, ensure_ascii=False, indent=2))
             return 0 if quality["healthy"] else 2
-
-        if args.command == "research-cycle":
-            output_root = Path(args.output).expanduser()
-            if not output_root.is_absolute():
-                output_root = REPO_ROOT / output_root
-            run_dir = run_research_cycle(
-                output_root=output_root,
-                objective=args.objective,
-                scenario=args.scenario,
-                agent_config_path=args.agent_config,
-                model_mode=args.model_mode,
-            )
-            manifest = json.loads((run_dir / "research_cycle_manifest.json").read_text(encoding="utf-8"))
-            print(json.dumps({
-                "research_cycle_id": manifest["research_cycle_id"],
-                "output_dir": str(run_dir),
-                "classification": manifest["classification"],
-                "model_mode": manifest["model"]["selected_mode"],
-                "model": manifest["model"]["model"],
-                "model_calls": manifest["model"]["call_count"],
-                "candidate_experiment_status": manifest["candidate_experiment_status"],
-                "formal_baseline": manifest["formal_baseline"],
-                "broker_connected": manifest["broker_connected"],
-                "orders_generated": manifest["orders_generated"],
-            }, ensure_ascii=False, indent=2))
-            return 0
-
-        if args.command == "real-summary-research":
-            run_dir = run_real_summary_research(
-                output_root=args.output,
-                agent_config_path=args.agent_config,
-                summary_path=args.summary,
-            )
-            manifest = json.loads((run_dir / "research_manifest.json").read_text(encoding="utf-8"))
-            print(json.dumps({
-                "research_id": manifest["research_id"],
-                "output_dir": str(run_dir),
-                "classification": manifest["classification"],
-                "status": manifest["status"],
-                "model_mode": manifest["model"]["selected_mode"],
-                "provider": manifest["model"].get("provider"),
-                "model": manifest["model"].get("model"),
-                "model_calls": manifest["model"].get("call_count", 0),
-                "token_usage": manifest["model"].get("usage"),
-                "token_usage_total": manifest["model"].get("usage_total"),
-                "token_usage_by_attempt": manifest["model"].get("usage_by_attempt"),
-                "cost_status": manifest["model"].get("cost_status"),
-                "formal_baseline": manifest["formal_baseline"],
-                "backtest_run": manifest["backtest_run"],
-                "broker_connected": manifest["broker_connected"],
-                "orders_generated": manifest["orders_generated"],
-            }, ensure_ascii=False, indent=2))
-            return 0 if str(manifest["status"]).startswith("COMPLETED_REAL_LLM") else 2
-
-        if args.command == "paper-ranking-review":
-            run_dir = run_paper_ranking_review(
-                ranking_dir=args.ranking_dir,
-                capture_manifest_path=args.capture_manifest,
-                output_root=args.output,
-                agent_config_path=args.agent_config,
-            )
-            manifest = json.loads((run_dir / "review-manifest.json").read_text(encoding="utf-8"))
-            model = manifest["model"]
-            print(json.dumps({
-                "review_id": manifest["review_id"],
-                "output_dir": str(run_dir),
-                "report": str(run_dir / "research-report.md"),
-                "status": manifest["status"],
-                "model_mode": model["requested_mode"],
-                "provider": model.get("provider"),
-                "model": model.get("model"),
-                "model_calls": model.get("call_count", 0),
-                "retry_count": model.get("retry_count", 0),
-                "token_usage": model.get("usage"),
-                "cost_status": model.get("cost_status"),
-                "formal_baseline": manifest["formal_baseline"],
-                "broker_connected": manifest["broker_connected"],
-                "orders_generated": manifest["orders_generated"],
-            }, ensure_ascii=False, indent=2))
-            return 0 if manifest["status"] == "COMPLETED_REAL_LLM_REVIEW" else 2
 
         if args.command == "lookback-pair-rank":
             def repo_path(value: str) -> Path:
