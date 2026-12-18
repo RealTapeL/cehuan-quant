@@ -14,6 +14,7 @@ import pytest
 from cehuan.cli import daily_research as daily_cli
 from cehuan.cli import main as cli
 from cehuan.data.security_identity import IDENTITY_EVENT_COLUMNS
+from cehuan.research import daily_paper_capture
 from cehuan.research import daily_paper_run
 from cehuan.research import daily_research_brief
 from cehuan.research.lookback_pair import FIXED_SYMBOLS
@@ -288,12 +289,12 @@ def test_empty_history_responses_are_sealed_as_needs_data(tmp_path: Path, monkey
     assert len(capture["requests"]) == 4  # 两条行情探测为空后封存，不抓其余 9 只证券。
     assert capture["readiness_probe"]["responses_reused_for_full_capture"] == []
     assert any(item["status"] == "FAILED_VALIDATION" for item in capture["requests"].values())
-    assert capture_seal["capture_manifest_sha256"] == daily_paper_run._sha(capture_path)
+    assert capture_seal["capture_manifest_sha256"] == daily_paper_capture.sha256_path(capture_path)
     assert capture["raw_response_sha256"] == {
         item["path"]: item["sha256"] for item in capture["raw_responses"]
     }
     assert all(path.is_file() for path in response_paths)
-    assert all(daily_paper_run._sha(path) == capture["raw_response_sha256"][str(path.relative_to(run_dir))] for path in response_paths)
+    assert all(daily_paper_capture.sha256_path(path) == capture["raw_response_sha256"][str(path.relative_to(run_dir))] for path in response_paths)
     assert not (run_dir / "bars.csv").exists()
     assert not (run_dir / "ranking" / "paper-ranking-manifest.json").exists()
     assert manifest["rankings_generated"] is False
@@ -389,7 +390,7 @@ def test_modified_raw_response_hash_blocks_ranking_and_model(tmp_path: Path, mon
     """验证修改原始响应哈希阻断排名与模型。本用例通过断言确认该边界；失败时由 pytest 报告具体断言位置。 参数：`tmp_path`：pytest 提供的临时目录；`monkeypatch`：pytest 提供的环境/属性替换工具。无业务返回值；涉及文件写入时限定在测试夹具目录。"""
     pool, config, identity = _inputs(tmp_path / "inputs")
     monkeypatch.setattr(daily_paper_run, "REPO_ROOT", tmp_path)
-    original_request = daily_paper_run._request
+    original_request = daily_paper_capture.request_capture_data
     mutated = False
 
     def mutate_sealed_source(*args: Any, **kwargs: Any):
@@ -403,7 +404,7 @@ def test_modified_raw_response_hash_blocks_ranking_and_model(tmp_path: Path, mon
             mutated = True
         return result
 
-    monkeypatch.setattr(daily_paper_run, "_request", mutate_sealed_source)
+    monkeypatch.setattr(daily_paper_capture, "request_capture_data", mutate_sealed_source)
     dates = pd.bdate_range(end=SIGNAL_DATE, periods=21).strftime("%Y-%m-%d").tolist()
     start = datetime(2026, 11, 20, 18, 30, tzinfo=SHANGHAI)
     run_dir = daily_paper_run.run_daily_paper_workflow(
