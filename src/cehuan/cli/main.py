@@ -14,9 +14,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from cehuan.backtest.artifacts import write_backtest_artifacts
-from cehuan.backtest.cli_inputs import prepare_backtest_inputs
-from cehuan.backtest.engine import run_backtest
+from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.daily_research import register_daily_research_commands
 from cehuan.config import load_config
 from cehuan.data.akshare_adapter import make_akshare_provider
@@ -68,22 +66,6 @@ def _write_json(value: object, path: Path) -> None:
     """创建父目录并写 UTF-8 JSON。参数：value 为 JSON 兼容对象，path 为目标文件。副作用：写入或覆盖路径；调用方须先保证目录策略安全。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
-
-
-def _console_metrics_summary(metrics: dict[str, object]) -> dict[str, object]:
-    """为终端显示压缩滚动诊断窗口列表，同时保留完整保存指标。参数：metrics 为回测指标。返回：副本字典；不修改传入指标。"""
-    summary = dict(metrics)
-    evaluation = summary.get("chronological_evaluation")
-    if isinstance(evaluation, dict):
-        evaluation_summary = dict(evaluation)
-        rolling = evaluation_summary.get("rolling_fixed_rule_diagnostics")
-        if isinstance(rolling, dict):
-            rolling_summary = dict(rolling)
-            windows = rolling_summary.pop("windows", [])
-            rolling_summary["window_count"] = len(windows)
-            evaluation_summary["rolling_fixed_rule_diagnostics"] = rolling_summary
-        summary["chronological_evaluation"] = evaluation_summary
-    return summary
 
 
 def _provider_for(config: dict[str, object], source: str | None):
@@ -180,38 +162,7 @@ def _parser() -> argparse.ArgumentParser:
     quality.add_argument("--max-age-days", type=int, help="可选的最大日历日滞后；未提供交易日历时仅作粗略检查")
     quality.add_argument("--calendar", help="交易日历 CSV，用于检查行情日期覆盖")
 
-    backtest = subs.add_parser("backtest", help="运行技术基线回测")
-    backtest.add_argument("--data", required=True)
-    backtest.add_argument("--cash", type=float, required=True)
-    backtest.add_argument("--config")
-    backtest.add_argument("--security-master")
-    backtest.add_argument("--benchmark-data", help="可选独立基准规范日线 CSV")
-    backtest.add_argument("--universe", help="仅供 --diagnostic 使用的每日股票池 CSV 或快照目录")
-    backtest.add_argument("--prevalidated-quality", help="universe-audit 生成且与已过滤 --data 哈希匹配的 point_in_time_quality.json")
-    backtest.add_argument("--identity-events", help="证券身份变更事件 CSV；默认读取配置")
-    backtest.add_argument("--out-date-evidence", help="正式模式下绑定的逐条退市边界证据登记表")
-    backtest.add_argument("--unknown-type-review", help="正式模式下绑定的未知类型逐代码分类表")
-    backtest.add_argument("--unknown-type-summary", help="未知类型审计生成的 summary.json")
-    backtest.add_argument("--unknown-type-bars", help="未知类型行情覆盖检查所用的原始规范 bars.csv")
-    backtest.add_argument("--formal", action="store_true", help="正式历史基线；必须提供通过审计且与本次输入完全匹配的 readiness 报告")
-    backtest.add_argument("--diagnostic", action="store_true", help="显式运行非正式研究诊断，可使用配置回退规则")
-    backtest.add_argument(
-        "--accounting-mode", choices=("legacy", "ledger_shadow", "ledger_v2"), default="legacy",
-        help="研究账务路径；ledger_v2 是非正式诊断，不能用于 formal",
-    )
-    backtest.add_argument("--readiness", help="由 baseline-readiness 生成的就绪报告")
-    backtest.add_argument("--readiness-universe", help="正式模式下绑定 readiness 的点时股票池快照目录")
-    backtest.add_argument("--readiness-quality", help="正式模式下绑定 readiness 的点时质量 JSON")
-    backtest.add_argument("--corporate-actions", help="正式模式下使用的公司行动表")
-    backtest.add_argument("--accounting-events", help="带来源原件与人工复核字段的事件 CSV；仅限 ledger_v2 研究诊断")
-    backtest.add_argument("--accounting-opening-snapshot", help="ledger_v2 分窗口续跑使用的前一期 accounting_snapshot.json")
-    backtest.add_argument("--backtest-checkpoint", help="完整 rule-based ledger_v2 研究策略续跑 checkpoint")
-    backtest.add_argument("--trading-calendar", help="checkpoint 续跑所用交易日历 CSV，至少覆盖期末后的下一开市日")
-    backtest.add_argument("--corporate-action-coverage", help="逐证券公司行动覆盖与来源复核表")
-    backtest.add_argument("--market-rules", help="有效日期交易规则 CSV")
-    backtest.add_argument("--fees", help="有效日期历史费率 CSV")
-    backtest.add_argument("--evaluation-start", help="正式模式评价区间开始日期 YYYY-MM-DD")
-    backtest.add_argument("--evaluation-end", help="正式模式评价区间结束日期 YYYY-MM-DD")
+    register_backtest_command(subs.add_parser)
 
     universe_audit = subs.add_parser("universe-audit", help="核对每日股票池、行情覆盖、停牌状态差异和退市样本覆盖")
     universe_audit.add_argument("--universe", required=True, help="包含 manifest.json 与 securities_by_date.csv 的股票池快照目录")
@@ -736,39 +687,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(quality, ensure_ascii=False, indent=2))
             return 0 if quality["healthy"] else 2
-
-        if args.command == "backtest":
-            config = load_config(args.config)
-
-            # 1. 参数准入、正式 readiness 重建、文件读取和诊断输入组装。
-            prepared = prepare_backtest_inputs(args, config, REPO_ROOT)
-
-            # 2. 保持回测引擎签名与策略计算口径不变。
-            run_started_at_utc = datetime.now(timezone.utc).isoformat()
-            result = run_backtest(prepared.bars, args.cash, config, **prepared.engine_kwargs)
-            run_completed_at_utc = datetime.now(timezone.utc).isoformat()
-
-            # 3. 再核输入哈希并发布已完成的实验产物。
-            prepared.verify_after_run(result)
-            folder, published_metrics = write_backtest_artifacts(
-                REPO_ROOT / "outputs",
-                result,
-                config,
-                run_started_at_utc=run_started_at_utc,
-                run_completed_at_utc=run_completed_at_utc,
-                input_copies=prepared.artifact_inputs,
-                accounting_event_source_audit=(
-                    prepared.accounting_event_bundle.source_audit
-                    if prepared.accounting_event_bundle is not None else None
-                ),
-                universe_summary=prepared.universe_summary,
-                universe_discrepancies=prepared.universe_discrepancies,
-            )
-            print(json.dumps({
-                "experiment_dir": str(folder),
-                "metrics": _console_metrics_summary(published_metrics),
-            }, ensure_ascii=False, indent=2))
-            return 0
 
         if args.command == "plan":
             readiness_context = None
