@@ -54,6 +54,7 @@ from cehuan.backtest.execution_rules import (
     price_limit_block,
 )
 from cehuan.backtest.day_accounting import DailyAccountingContext, DailyAccountingEventProcessor
+from cehuan.backtest.execution import TargetExecutionContext, execute_target_weights
 from cehuan.backtest.target_generation import build_ranked_target_update
 from cehuan.backtest.event_scheduler import AccountingEventSchedule, SupportedAccountingEvent
 from cehuan.config import load_config
@@ -828,11 +829,11 @@ def run_backtest(
             is_suspended=False,
         )
 
-    def sync_projection_from_ledger() -> None:
+    def sync_projection_from_ledger() -> float:
         """把账本现金和持仓批次汇总同步到回测目标生成所用的投影状态。"""
         nonlocal cash
         if execution_ledger is None:
-            return
+            return cash
         cash = float(execution_ledger.cash_cny)
         holdings.clear()
         cost_basis_cny.clear()
@@ -843,6 +844,7 @@ def run_backtest(
             acquired = lot.acquired_on.isoformat()
             previous = holding_since.get(lot.symbol)
             holding_since[lot.symbol] = min(previous, acquired) if previous else acquired
+        return cash
 
     if execution_ledger is not None:
         sync_projection_from_ledger()
@@ -928,233 +930,33 @@ def run_backtest(
         ))
 
         if pending_targets is not None:
-            estimate_equity = cash
-            for symbol, shares in holdings.items():
-                row = day.loc[symbol] if symbol in day.index else None
-                mark = float(row["open"]) if row is not None and pd.notna(row["open"]) else last_prices.get(symbol, 0.0)
-                estimate_equity += shares * mark
-            target_shares: dict[str, int] = {}
-            for symbol, weight in pending_targets.items():
-                row = day.loc[symbol] if symbol in day.index else None
-                if row is None or pd.isna(row["open"]) or float(row["open"]) <= 0:
-                    continue
-                target_amount = estimate_equity * weight
-                minimum, step = order_constraints(row, "BUY", market, allow_fallback=not use_effective_schedules)
-                raw_target = int(target_amount / float(row["open"]))
-                target_shares[symbol] = round_order_quantity(raw_target, minimum, step)
-
-            # Keep migrated shares unchanged while the successor builds its own
-            # lookback. A signal from the previous code is never carried over.
-            protected_symbols = {
-                symbol for symbol, ready_index in transition_signal_ready_index.items()
-                if symbol in holdings and global_index <= ready_index
-            }
-            for symbol in protected_symbols:
-                target_shares[symbol] = holdings[symbol]
-
-            # Sells first, so their proceeds can fund the target buys.
-            for symbol in list(holdings):
-                current = holdings.get(symbol, 0)
-                desired = target_shares.get(symbol, 0)
-                quantity = max(0, current - desired)
-                if quantity and execution_ledger is not None:
-                    trade_day = pd.Timestamp(date).date()
-                    available = sum(
-                        lot.sellable_on(trade_day)
-                        for lot in execution_ledger.positions
-                        if lot.symbol == symbol
-                    )
-                    unavailable = max(0, quantity - available)
-                    if unavailable:
-                        blocked_orders.append({
-                            "trade_date": day_date,
-                            "symbol": symbol,
-                            "side": "SELL",
-                            "quantity": unavailable,
-                            "reason": "送转或新买入股份尚未到可卖日期；按 T+1/可流通日约束保留持仓",
-                        })
-                    quantity = min(quantity, available)
-                row = day.loc[symbol] if symbol in day.index else None
-                if row is None:
-                    if quantity:
-                        blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "SELL", "quantity": quantity, "reason": "當日無行情行，交易狀態無法確認"})
-                    continue
-                minimum, step = order_constraints(row, "SELL", market, allow_fallback=not use_effective_schedules)
-                quantity = round_order_quantity(
-                    quantity, minimum, step,
-                    allow_full_liquidation=True, full_position_shares=current,
-                )
-                if quantity <= 0:
-                    continue
-                eligible, reason = status_is_sell_eligible(row, market, require_order_rules=use_effective_schedules)
-                if not eligible:
-                    blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "SELL", "quantity": quantity, "reason": reason})
-                    continue
-                limit_reason = price_limit_block(
-                    row, row.get("previous_close"), "SELL", market,
-                    require_quote_bounds=use_effective_schedules,
-                )
-                if limit_reason:
-                    blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "SELL", "quantity": quantity, "reason": limit_reason})
-                    continue
-                reference = float(row["open"])
-                fill_price = reference * (1.0 - slippage)
-                notional = quantity * fill_price
-                fee_row = scheduled_fees_by_date.get(day_date)
-                fee_components = (
-                    scheduled_fee_components(notional, "SELL", fee_row)
-                    if fee_row is not None else calculate_configured_fee_components(notional, "SELL", costs)
-                )
-                fees = sum(fee_components.values())
-                acquisition_date = holding_since.get(symbol, "")
-                if execution_ledger is None:
-                    allocated_basis = cost_basis_cny.get(symbol, 0.0) * quantity / current if current else 0.0
-                    realized_pnl = notional - fees - allocated_basis
-                    cash += notional - fees
-                    holdings[symbol] = current - quantity
-                    cost_basis_cny[symbol] = max(0.0, cost_basis_cny.get(symbol, 0.0) - allocated_basis)
-                else:
-                    (entry,) = execution_ledger.apply_fill(TradeFill(
-                        fill_id=f"bt-{day_date}-{symbol}-SELL-{trade_sequence_start + len(trades):08d}",
-                        trade_date=day_date,
-                        symbol=symbol,
-                        side="SELL",
-                        quantity=quantity,
-                        price_cny=Decimal(str(fill_price)),
-                        fees=tuple(
-                            FeeItem(name, Decimal(str(amount)))
-                            for name, amount in fee_components.items()
-                        ),
-                    ))
-                    entry_details = dict(entry.details)
-                    allocated_basis = float(Decimal(entry_details["allocated_cost_basis_cny"]))
-                    realized_pnl = float(Decimal(entry_details["realized_pnl_cny"]))
-                    sync_projection_from_ledger()
-                total_turnover += notional
-                execution_impact = quantity * (reference - fill_price)
-                trades.append({
-                    "trade_date": day_date, "symbol": symbol, "side": "SELL", "quantity": quantity,
-                    "reference_price": reference, "estimated_fill_price": fill_price,
-                    "notional_cny": notional, "fees_cny": fees,
-                    "commission_cny": fee_components["commission_cny"],
-                    "stamp_duty_cny": fee_components["stamp_duty_cny"],
-                    "transfer_fee_cny": fee_components["transfer_fee_cny"],
-                    "execution_impact_vs_reference_cny": execution_impact,
-                    "allocated_cost_basis_cny": allocated_basis, "realized_pnl_cny": realized_pnl,
-                    "holding_since": acquisition_date, "reason": "目标排名/权重调整；次交易日开盘模拟",
-                })
-                if fee_row is not None:
-                    trades[-1].update({"fee_source": fee_row["source"], "fee_valid_from": fee_row["valid_from"].date().isoformat()})
-                if use_effective_schedules:
-                    trades[-1].update({
-                        "market_rule_source": row["market_rule_source"],
-                        "market_rule_source_sha256": row["market_rule_source_sha256"],
-                        "market_rule_valid_from": pd.Timestamp(row["market_rule_valid_from"]).date().isoformat(),
-                    })
-                if holdings.get(symbol, 0) <= 0:
-                    holdings.pop(symbol, None)
-                    cost_basis_cny.pop(symbol, None)
-                    holding_since.pop(symbol, None)
-
-            for symbol, desired in target_shares.items():
-                current = holdings.get(symbol, 0)
-                quantity = desired - current
-                row = day.loc[symbol] if symbol in day.index else None
-                if row is None:
-                    if quantity > 0:
-                        blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "BUY", "quantity": quantity, "reason": "當日無行情行，交易狀態無法確認"})
-                    continue
-                minimum, step = order_constraints(row, "BUY", market, allow_fallback=not use_effective_schedules)
-                quantity = round_order_quantity(quantity, minimum, step)
-                if quantity < minimum:
-                    continue
-                eligible, reason = status_is_buy_eligible(row, market, require_order_rules=use_effective_schedules)
-                if not eligible:
-                    blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "BUY", "quantity": quantity, "reason": reason})
-                    continue
-                limit_reason = price_limit_block(
-                    row, row.get("previous_close"), "BUY", market,
-                    require_quote_bounds=use_effective_schedules,
-                )
-                if limit_reason:
-                    blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "BUY", "quantity": quantity, "reason": limit_reason})
-                    continue
-                reference = float(row["open"])
-                fill_price = reference * (1.0 + slippage)
-                while quantity >= minimum:
-                    notional = quantity * fill_price
-                    fee_row = scheduled_fees_by_date.get(day_date)
-                    fee_components = (
-                        scheduled_fee_components(notional, "BUY", fee_row)
-                        if fee_row is not None else calculate_configured_fee_components(notional, "BUY", costs)
-                    )
-                    fees = sum(fee_components.values())
-                    if execution_ledger is None:
-                        cash_sufficient = notional + fees <= cash
-                    else:
-                        cash_sufficient = (
-                            Decimal(str(fill_price)) * quantity + Decimal(str(fees))
-                            <= execution_ledger.cash_cny
-                        )
-                    if cash_sufficient:
-                        break
-                    quantity -= step
-                if quantity < minimum:
-                    blocked_orders.append({"trade_date": day_date, "symbol": symbol, "side": "BUY", "quantity": desired - current, "reason": "可用現金不足，按買入單位縮減後仍無法成交"})
-                    continue
-                notional = quantity * fill_price
-                fee_row = scheduled_fees_by_date.get(day_date)
-                fee_components = (
-                    scheduled_fee_components(notional, "BUY", fee_row)
-                    if fee_row is not None else calculate_configured_fee_components(notional, "BUY", costs)
-                )
-                fees = sum(fee_components.values())
-                if execution_ledger is None:
-                    cash -= notional + fees
-                    holdings[symbol] = current + quantity
-                    cost_basis_cny[symbol] = cost_basis_cny.get(symbol, 0.0) + notional + fees
-                    holding_since.setdefault(symbol, day_date)
-                else:
-                    sellable_from = next_open_session_by_date.get(day_date)
-                    if sellable_from is None:
-                        raise ValueError(
-                            f"{day_date} 买入成交缺少下一交易日历，无法确定 T+1 可卖日期"
-                        )
-                    execution_ledger.apply_fill(TradeFill(
-                        fill_id=f"bt-{day_date}-{symbol}-BUY-{trade_sequence_start + len(trades):08d}",
-                        trade_date=day_date,
-                        symbol=symbol,
-                        side="BUY",
-                        quantity=quantity,
-                        price_cny=Decimal(str(fill_price)),
-                        fees=tuple(
-                            FeeItem(name, Decimal(str(amount)))
-                            for name, amount in fee_components.items()
-                        ),
-                        sellable_from=sellable_from,
-                    ))
-                    sync_projection_from_ledger()
-                total_turnover += notional
-                execution_impact = quantity * (fill_price - reference)
-                trades.append({
-                    "trade_date": day_date, "symbol": symbol, "side": "BUY", "quantity": quantity,
-                    "reference_price": reference, "estimated_fill_price": fill_price,
-                    "notional_cny": notional, "fees_cny": fees,
-                    "commission_cny": fee_components["commission_cny"],
-                    "stamp_duty_cny": fee_components["stamp_duty_cny"],
-                    "transfer_fee_cny": fee_components["transfer_fee_cny"],
-                    "execution_impact_vs_reference_cny": execution_impact,
-                    "allocated_cost_basis_cny": 0.0, "realized_pnl_cny": pd.NA,
-                    "holding_since": holding_since[symbol], "reason": "收盘排名入选；次交易日开盘模拟",
-                })
-                if fee_row is not None:
-                    trades[-1].update({"fee_source": fee_row["source"], "fee_valid_from": fee_row["valid_from"].date().isoformat()})
-                if use_effective_schedules:
-                    trades[-1].update({
-                        "market_rule_source": row["market_rule_source"],
-                        "market_rule_source_sha256": row["market_rule_source_sha256"],
-                        "market_rule_valid_from": pd.Timestamp(row["market_rule_valid_from"]).date().isoformat(),
-                    })
+            cash, daily_turnover = execute_target_weights(
+                TargetExecutionContext(
+                    cash_cny=cash,
+                    holdings=holdings,
+                    cost_basis_cny=cost_basis_cny,
+                    holding_since=holding_since,
+                    last_prices=last_prices,
+                    transition_signal_ready_index=transition_signal_ready_index,
+                    ledger=execution_ledger,
+                    market=market,
+                    use_effective_schedules=use_effective_schedules,
+                    slippage=slippage,
+                    costs=costs,
+                    scheduled_fees_by_date=scheduled_fees_by_date,
+                    next_open_session_by_date=next_open_session_by_date,
+                    global_index=global_index,
+                    trade_sequence_start=trade_sequence_start,
+                    trades=trades,
+                    blocked_orders=blocked_orders,
+                    sync_ledger_projection=sync_projection_from_ledger,
+                ),
+                day,
+                date,
+                day_date,
+                pending_targets,
+            )
+            total_turnover += daily_turnover
             pending_targets = None
 
         # Research accounting convention: company-action entitlement snapshots
