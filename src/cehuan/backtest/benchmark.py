@@ -26,6 +26,7 @@ class BenchmarkCurves:
     rows: pd.DataFrame
     method: str
     values: pd.Series
+    gaps: tuple[str, ...]
     base_equity_cny: float
     equity_values: pd.Series
 
@@ -41,7 +42,7 @@ def build_benchmark_curves(
 ) -> BenchmarkCurves:
     """根据独立指数或股票池等权回报构造基准曲线。
 
-    `curve` 是回测逐日组合权益；`data` 是已规范行情，且包含 `previous_close`。
+    `curve` 是回测逐日组合权益；`data` 是已规范行情。
     `benchmark_frame` 如提供，必须包含配置基准的完整评价窗口。checkpoint 续跑时，
     首日基准收益衔接 checkpoint 保存的上一窗口指数收盘价。
     返回值供指标、审计摘要和 checkpoint 构造共同使用。缺数据、坏质量或 checkpoint
@@ -49,6 +50,7 @@ def build_benchmark_curves(
     """
     benchmark_symbol = str(config.get("benchmark", {}).get("symbol", ""))
     benchmark_data: pd.DataFrame | None = None
+    peer_gaps: list[str] = []
     if benchmark_frame is not None:
         benchmark_data = normalize_bar_frame(benchmark_frame)
         benchmark_quality = check_data_quality(
@@ -70,15 +72,56 @@ def build_benchmark_curves(
         benchmark_method = f"configured_index_close_return:{benchmark_symbol}"
     elif benchmark_frame is None:
         peer_data = data.copy()
-        peer_data["raw_close_return"] = peer_data["close"].div(peer_data["previous_close"]).sub(1.0)
         allowed = peer_data.apply(
             lambda row: status_is_buy_eligible(row, market, require_order_rules=False)[0], axis=1
         )
-        peer_data["peer_return_eligible"] = allowed & peer_data["raw_close_return"].notna()
-        peer_returns = peer_data.loc[peer_data["peer_return_eligible"]].assign(
-            trade_date_key=lambda table: pd.to_datetime(table["trade_date"]).dt.strftime("%Y-%m-%d")
-        ).groupby("trade_date_key")["raw_close_return"].mean()
-        benchmark_method = "equal-weight daily returns of status-known eligible input symbols; not an index benchmark"
+        peer_data["peer_return_eligible"] = allowed
+        all_open_dates = sorted(pd.to_datetime(peer_data["trade_date"]).dt.strftime("%Y-%m-%d").unique())
+        previous_open_date = {
+            current: previous for previous, current in zip(all_open_dates, all_open_dates[1:])
+        }
+        peer_data["trade_date_key"] = pd.to_datetime(peer_data["trade_date"]).dt.strftime("%Y-%m-%d")
+        price_lookup = {
+            (str(row.symbol), str(row.trade_date_key)): row.adjusted_close
+            for row in peer_data.itertuples(index=False)
+        }
+        evaluation_dates = curve["trade_date"].astype(str).tolist()
+        daily_returns: dict[str, float] = {}
+        for day_index, day in enumerate(evaluation_dates):
+            eligible = peer_data.loc[
+                peer_data["peer_return_eligible"] & peer_data["trade_date_key"].eq(day)
+            ]
+            if eligible.empty:
+                # No eligible constituent means the equal-weight account remains in cash.
+                daily_returns[day] = 0.0
+                continue
+            prior_day = previous_open_date.get(day)
+            is_base_day = prior_day is None and day_index == 0
+            if prior_day is None:
+                prior_day = day if day_index == 0 else evaluation_dates[day_index - 1]
+            returns: list[float] = []
+            for row in eligible.itertuples(index=False):
+                current_price = pd.to_numeric(pd.Series([row.adjusted_close]), errors="coerce").iloc[0]
+                previous_price = (
+                    current_price if is_base_day else pd.to_numeric(
+                        pd.Series([price_lookup.get((str(row.symbol), prior_day))]), errors="coerce"
+                    ).iloc[0]
+                )
+                if (
+                    pd.isna(current_price) or not np.isfinite(float(current_price)) or float(current_price) <= 0
+                    or pd.isna(previous_price) or not np.isfinite(float(previous_price)) or float(previous_price) <= 0
+                ):
+                    peer_gaps.append(
+                        f"{row.symbol} {day}: 缺少当日或前一开市日 adjusted_close"
+                    )
+                    continue
+                returns.append(float(current_price) / float(previous_price) - 1.0)
+            if returns:
+                daily_returns[day] = float(np.mean(returns))
+        peer_returns = pd.Series(daily_returns, dtype=float)
+        benchmark_method = (
+            "equal-weight eligible input symbols adjusted_close daily return; not an index benchmark"
+        )
 
     if benchmark_method.startswith("configured_index_close_return:"):
         benchmark_rows["trade_date_key"] = pd.to_datetime(benchmark_rows["trade_date"]).dt.strftime("%Y-%m-%d")
@@ -103,10 +146,13 @@ def build_benchmark_curves(
                 float(aligned_close.iloc[0]) / float(checkpoint.benchmark_previous_close_cny) - 1.0
             )
     else:
-        peer_curve = pd.Series(
-            [float(peer_returns.get(day, 0.0)) for day in curve["trade_date"]],
-            index=curve.index,
-            dtype=float,
+        peer_curve = (
+            pd.Series(dtype=float)
+            if peer_gaps else pd.Series(
+                [float(peer_returns.get(str(day), 0.0)) for day in curve["trade_date"]],
+                index=curve.index,
+                dtype=float,
+            )
         )
 
     base_equity = (
@@ -115,10 +161,10 @@ def build_benchmark_curves(
     )
     daily_values = pd.Series(
         base_equity * (1.0 + peer_curve.fillna(0.0)).cumprod().to_numpy()
-    )
+    ) if not peer_curve.empty else pd.Series(dtype=float)
     benchmark_values = (
         pd.concat([pd.Series([base_equity]), daily_values], ignore_index=True)
-        if checkpoint is not None else daily_values
+        if checkpoint is not None and not peer_gaps else daily_values
     )
     equity_values = (
         pd.concat(
@@ -132,6 +178,7 @@ def build_benchmark_curves(
         rows=benchmark_rows,
         method=benchmark_method,
         values=benchmark_values,
+        gaps=tuple(peer_gaps),
         base_equity_cny=base_equity,
         equity_values=equity_values,
     )

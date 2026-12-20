@@ -410,7 +410,7 @@ def test_backtest_uses_independent_configured_index_benchmark():
 
     result = run_backtest(stock_data, 100_000, config, benchmark_frame=index_data)
 
-    expected_return = float(index_data["close"].iloc[-1] / index_data["close"].iloc[0] - 1)
+    expected_return = float(index_data["adjusted_close"].iloc[-1] / index_data["adjusted_close"].iloc[0] - 1)
     assert result["metrics"]["benchmark_method"] == "configured_index_close_return:SH000300"
     assert abs(result["metrics"]["peer_benchmark_return"] - expected_return) < 1e-12
     assert abs(result["metrics"]["benchmark_return"] - expected_return) < 1e-12
@@ -418,6 +418,47 @@ def test_backtest_uses_independent_configured_index_benchmark():
     assert result["metrics"]["benchmark_data_version_sha256"]
     assert any("价格指数" in item for item in result["metrics"]["limitations"])
     assert not any("输入股票池等权" in item for item in result["metrics"]["limitations"])
+
+
+def test_equal_weight_benchmark_uses_adjusted_close_across_ex_dividend_gap():
+    """除息日原始收盘跳空不应被误算成等权基准亏损。"""
+    from cehuan.backtest.benchmark import build_benchmark_curves
+
+    data = bars(2)
+    first_date, ex_date = sorted(data["trade_date"].unique())
+    data.loc[data["trade_date"] == first_date, ["close", "adjusted_close"]] = [100.0, 100.0]
+    data.loc[data["trade_date"] == ex_date, ["close", "adjusted_close"]] = [90.0, 100.0]
+    result = build_benchmark_curves(
+        curve=pd.DataFrame({"trade_date": [ex_date], "equity_cny": [100_000.0]}),
+        data=data,
+        config={"benchmark": {"symbol": ""}},
+        market=load_config()["market"],
+        checkpoint=None,
+        benchmark_frame=None,
+    )
+
+    assert result.method.startswith("equal-weight eligible input symbols adjusted_close")
+    assert result.values.tolist() == [100_000.0]
+
+
+def test_equal_weight_benchmark_blocks_comparison_when_adjusted_close_is_missing():
+    """合格证券缺少复权价时保留交易结果，但阻断基准比较且不缩小分母。"""
+    from cehuan.backtest.benchmark import build_benchmark_curves
+
+    data = bars(2)
+    first_date, ex_date = sorted(data["trade_date"].unique())
+    data.loc[(data["symbol"] == "SIM001") & (data["trade_date"] == first_date), "adjusted_close"] = pd.NA
+    result = build_benchmark_curves(
+        curve=pd.DataFrame({"trade_date": [ex_date], "equity_cny": [100_000.0]}),
+        data=data,
+        config={"benchmark": {"symbol": ""}},
+        market=load_config()["market"],
+        checkpoint=None,
+        benchmark_frame=None,
+    )
+
+    assert result.values.empty
+    assert result.gaps == ("SIM001 2025-01-02: 缺少当日或前一开市日 adjusted_close",)
 
 
 @pytest.mark.parametrize("drop_position", [5, -1], ids=["middle-session", "last-session"])

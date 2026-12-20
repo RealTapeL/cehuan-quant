@@ -1246,7 +1246,7 @@ def run_backtest(
     if benchmark_data is not None:
         limitations.append("沪深300基准采用价格指数收盘价，不含成分股分红的总回报。")
     else:
-        limitations.append("没有独立指数行情时，使用输入股票池等权收益作参照；该参照不是市场指数，也不修正幸存者偏差。")
+        limitations.append("没有独立指数行情时，使用输入股票池合格证券的后复权收盘等权日收益作参照；该参照不是市场指数，也不修正幸存者偏差。")
     strategy_checkpoint: BacktestCheckpoint | None = None
     if normalized_calendar is not None:
         if execution_ledger is None:
@@ -1453,6 +1453,8 @@ def run_backtest(
             "sell_min_and_step_shares": market.get("sell_lot_shares"),
         },
         "benchmark_method": benchmark_method,
+        "benchmark_comparison_status": "BLOCKED_INCOMPLETE_ADJUSTED_CLOSE" if benchmark_curves.gaps else "AVAILABLE",
+        "benchmark_data_gaps": list(benchmark_curves.gaps),
         "result_type": (
             "formal_historical_baseline_research_not_simulated_or_real_account"
             if formal else "research_backtest_not_simulated_or_real_account"
