@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -25,6 +26,45 @@ from cehuan.data.security_identity import read_security_identity_events, sha256_
 from cehuan.data.security_master import apply_security_master
 from cehuan.data.universe_snapshot import filter_bars_to_point_in_time_universe
 from cehuan.research.baseline_readiness import readiness_input_hashes
+
+
+@dataclass(frozen=True)
+class InputFile:
+    """实际输入文件及其字节摘要；未提供来源时使用 None。"""
+
+    path: Path
+    sha256: str
+
+
+@dataclass(frozen=True)
+class Dataset:
+    """记录本次行情、资格和账务来源；不将缺失来源描述为已验证。"""
+
+    bars: InputFile
+    universe: InputFile | None
+    quality: InputFile | None
+    calendar: InputFile | None
+    identity_events: InputFile | None
+    corporate_actions: InputFile | None
+    market_rules: InputFile | None
+    fees: InputFile | None
+    eligibility_source: str
+
+
+@dataclass(frozen=True)
+class StudySpec:
+    """冻结评价日期及研究描述；诊断模式此批尚不应用窗口裁剪。"""
+
+    hypothesis_id: str
+    warmup_start: date
+    start: date
+    end: date
+    primary_metric: str = "NOT_PROVIDED"
+    criterion: str = "NOT_PROVIDED"
+
+    def __post_init__(self) -> None:
+        if not self.warmup_start <= self.start <= self.end:
+            raise ValueError("评价窗口必须满足 warmup_start <= start <= end")
 
 
 @dataclass
@@ -117,6 +157,8 @@ class PreparedBacktestInputs:
     产物发布；``artifact_inputs`` 供既有产物发布器复制本次实际输入。
     """
 
+    dataset: Dataset
+    study: StudySpec
     bars: pd.DataFrame
     engine_kwargs: dict[str, Any]
     bars_path: Path
@@ -133,6 +175,12 @@ class PreparedBacktestInputs:
     universe_discrepancies: pd.DataFrame | None
     market_rules_path_sha256: str | None
     fees_path_sha256: str | None
+
+    def run(self, cash: float, config: dict[str, Any]) -> dict[str, Any]:
+        """把集中组装的输入交给兼容引擎，保留其现有调用语义。"""
+        from cehuan.backtest.engine import run_backtest
+
+        return run_backtest(self.bars, cash, config, **self.engine_kwargs)
 
     @property
     def artifact_inputs(self) -> dict[str, Path | None]:
@@ -413,7 +461,7 @@ def read_backtest_input_files(
 
 
 def assemble_backtest_inputs(
-    args: Any, raw: BacktestInputFiles, formal: FormalReadinessInputs,
+    args: Any, raw: BacktestInputFiles, formal: FormalReadinessInputs, repo_root: Path,
 ) -> PreparedBacktestInputs:
     """执行质量与股票池语义校验，组装回测引擎参数及发布所需输入。"""
     bars = raw.bars
@@ -435,8 +483,40 @@ def assemble_backtest_inputs(
     if raw.security_master is not None:
         bars = apply_security_master(bars, raw.security_master)
 
+    def source(path: Path | None, known_hash: str | None = None) -> InputFile | None:
+        """记录真实提供的文件；未提供的来源保持未知。"""
+        if path is None:
+            return None
+        return InputFile(path=path, sha256=known_hash or sha256_file(path))
+
+    quality_argument = args.prevalidated_quality or (args.readiness_quality if args.formal else None)
+    quality_path = _repo_path(quality_argument, repo_root) if quality_argument else None
+    dataset = Dataset(
+        bars=InputFile(raw.bars_path, raw.source_data_sha256),
+        universe=source(raw.universe_path), quality=source(quality_path),
+        calendar=source(raw.trading_calendar_path, raw.trading_calendar_sha256),
+        identity_events=source(raw.identity_path), corporate_actions=source(raw.corporate_actions_path),
+        market_rules=source(raw.market_rules_path or (formal.context or {}).get("market_rules"),
+                            raw.market_rules_sha256),
+        fees=source(raw.fees_path or (formal.context or {}).get("fees"), raw.fees_sha256),
+        eligibility_source=("runtime_universe_filter" if raw.membership is not None else
+                            "prevalidated_quality" if raw.prevalidated_quality is not None else
+                            "unverified_input"),
+    )
+    # 参数缺失时登记实际输入范围，不向诊断引擎注入新的评价窗口。
+    if bars.empty:
+        raise ValueError("行情为空，无法确定评价窗口")
+    warmup_start = pd.Timestamp(bars["trade_date"].min()).date()
+    data_end = pd.Timestamp(bars["trade_date"].max()).date()
+    try:
+        start = date.fromisoformat(args.evaluation_start) if args.evaluation_start else warmup_start
+        end = date.fromisoformat(args.evaluation_end) if args.evaluation_end else data_end
+    except ValueError as exc:
+        raise ValueError("评价窗口日期必须为 YYYY-MM-DD") from exc
+    study = StudySpec(hypothesis_id="NOT_PROVIDED", warmup_start=warmup_start, start=start, end=end)
     event_bundle = raw.accounting_event_bundle
     return PreparedBacktestInputs(
+        dataset=dataset, study=study,
         bars=bars,
         engine_kwargs={
             "benchmark_frame": raw.benchmark,
@@ -496,4 +576,4 @@ def prepare_backtest_inputs(args: Any, config: Mapping[str, Any], repo_root: Pat
     accounting = read_backtest_accounting_inputs(args, config, repo_root)
     formal = rebuild_formal_readiness(args, config, repo_root, accounting.identity_path)
     raw = read_backtest_input_files(args, repo_root, accounting)
-    return assemble_backtest_inputs(args, raw, formal)
+    return assemble_backtest_inputs(args, raw, formal, repo_root)

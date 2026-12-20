@@ -15,7 +15,6 @@ from pathlib import Path
 
 from cehuan.backtest.artifacts import write_backtest_artifacts
 from cehuan.backtest.cli_inputs import prepare_backtest_inputs
-from cehuan.backtest.engine import run_backtest
 from cehuan.config import load_config
 
 
@@ -71,7 +70,7 @@ def run_backtest_command(args: argparse.Namespace, repo_root: Path) -> int:
     prepared = prepare_backtest_inputs(args, config, repo_root)
 
     run_started_at_utc = datetime.now(timezone.utc).isoformat()
-    result = run_backtest(prepared.bars, args.cash, config, **prepared.engine_kwargs)
+    result = prepared.run(args.cash, config)
     run_completed_at_utc = datetime.now(timezone.utc).isoformat()
 
     prepared.verify_after_run(result)

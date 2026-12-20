@@ -52,6 +52,8 @@ docs/experiments-index.md 中的一条记录。
 4. 新行为先写测试；新实验状态写进 docs/experiments-index.md。
 5. 大改前写一页 plan 回报；没确认不要重写全部。
 6. 一次 commit 只做一件事：重构和功能不能混。
+7. 不许为了让测试变绿而改弱、删除既有断言；新行为另加测试。
+8. 不 force push、不改写已推送历史。
 
 ## 常用
 - 测试：uv run pytest -q（Python 3.11，uv）

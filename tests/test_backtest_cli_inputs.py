@@ -45,3 +45,65 @@ def test_backtest_cli_checkpoint_requires_trading_calendar_before_file_read(caps
     captured = capsys.readouterr()
     assert exit_code == 1
     assert "--backtest-checkpoint 必须同时提供 --trading-calendar" in captured.err
+
+
+def test_prepared_dataset_records_hash_and_diagnostic_window_without_changing_engine_arguments():
+    """研究窗口登记与诊断引擎裁剪行为分开，输入来源可复核。"""
+    from pathlib import Path
+    import hashlib
+
+    from cehuan.backtest.cli_inputs import prepare_backtest_inputs
+    from cehuan.config import load_config
+
+    root = Path(__file__).resolve().parents[1]
+    data = root / "examples" / "demo_daily.csv"
+    args = cli_main._parser().parse_args([
+        "backtest", "--data", str(data), "--cash", "100000", "--diagnostic",
+        "--evaluation-start", "2025-01-04", "--evaluation-end", "2025-01-05",
+    ])
+    prepared = prepare_backtest_inputs(args, load_config(), root)
+    assert prepared.dataset.bars.path == data
+    assert prepared.dataset.bars.sha256 == hashlib.sha256(data.read_bytes()).hexdigest()
+    assert prepared.dataset.eligibility_source == "unverified_input"
+    assert prepared.dataset.quality is None
+    assert prepared.study.start.isoformat() == "2025-01-04"
+    assert prepared.study.end.isoformat() == "2025-01-05"
+    assert prepared.engine_kwargs["evaluation_start"] is None
+    assert prepared.engine_kwargs["evaluation_end"] is None
+
+
+def test_study_spec_rejects_invalid_date_order():
+    """登记窗口必须按预热、评价开始和结束日期排序。"""
+    from datetime import date
+    import pytest
+    from cehuan.backtest.cli_inputs import StudySpec
+
+    with pytest.raises(ValueError, match="warmup_start <= start <= end"):
+        StudySpec("candidate", date(2024, 1, 1), date(2024, 2, 1), date(2024, 1, 31))
+
+
+def test_prevalidated_dataset_binds_quality_and_bars(tmp_path):
+    """预过滤行情和质量文件均记录散列；报告错绑行情时继续拒绝。"""
+    import hashlib
+    import json
+    from pathlib import Path
+    import pytest
+
+    from cehuan.backtest.cli_inputs import prepare_backtest_inputs
+    from cehuan.config import load_config
+
+    root = Path(__file__).resolve().parents[1]
+    bars = root / "examples" / "demo_daily.csv"
+    quality = tmp_path / "quality.json"
+    quality.write_text(json.dumps({"healthy": True, "data_sha256": hashlib.sha256(bars.read_bytes()).hexdigest()}))
+    args = cli_main._parser().parse_args([
+        "backtest", "--data", str(bars), "--cash", "100000", "--diagnostic",
+        "--prevalidated-quality", str(quality),
+    ])
+    prepared = prepare_backtest_inputs(args, load_config(), root)
+    assert prepared.dataset.eligibility_source == "prevalidated_quality"
+    assert prepared.dataset.quality.path == quality
+    assert prepared.dataset.quality.sha256 == hashlib.sha256(quality.read_bytes()).hexdigest()
+    quality.write_text(json.dumps({"healthy": True, "data_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="SHA-256 不一致"):
+        prepare_backtest_inputs(args, load_config(), root)
