@@ -22,7 +22,7 @@ manifest 含 `schema_version`、生成器版本、各文件摘要与快照 ID、
 
 ## backtest 与 readiness
 
-目标入口：`cehuan backtest --dataset <dir> ...`，或由绑定该 dataset 的 StudySpec 引用。loader 检查 dataset_id、manifest、各文件与 quality 的哈希、phase/window 和状态；不读取 membership 数据、不执行第二次成员过滤。`backtest` 的旧数据 flags 明确报错并提示先构建 dataset；不得将旧参数悄悄转成未经证明的数据集。`baseline_diagnostics` 和 readiness 本轮不改，后续迁移时从相同 dataset 与 StudySpec 引用运行，readiness 验证同一 manifest、全部源文件和 quality 的绑定及对应证据，不建立另一套资格；hash 通过不代表公告内容或历史可得性已验证。继续保留 formal readiness、ledger 公司行动及身份事件 guard，不以数据封存替代正式资格。
+目标入口：`cehuan backtest --dataset <dir> ...`，或由绑定该 dataset 的 StudySpec 引用。loader 检查 dataset_id、manifest、各文件与 quality 的哈希、phase/window 和状态；不读取 membership 数据、不执行第二次成员过滤。本批 `backtest` 暂时保留旧数据 flags 并提示废弃，dataset 是新增入口；后续单独迁移旧调用方及测试后，再让旧 flags 报错并提示先构建 dataset。不得将旧参数悄悄转成未经证明的数据集。`baseline_diagnostics` 和 readiness 本轮不改，后续迁移时从相同 dataset 与 StudySpec 引用运行，readiness 验证同一 manifest、全部源文件和 quality 的绑定及对应证据，不建立另一套资格；hash 通过不代表公告内容或历史可得性已验证。继续保留 formal readiness、ledger 公司行动及身份事件 guard，不以数据封存替代正式资格。
 
 ## 迁移与验收
 
