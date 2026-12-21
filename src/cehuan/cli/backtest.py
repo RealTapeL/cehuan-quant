@@ -9,13 +9,16 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sys
 
 from cehuan.backtest.artifacts import write_backtest_artifacts
 from cehuan.backtest.cli_inputs import prepare_backtest_inputs
 from cehuan.config import load_config
+from cehuan.data.research_dataset import load_research_dataset
 
 
 def register_backtest_command(add_parser) -> None:
@@ -25,7 +28,8 @@ def register_backtest_command(add_parser) -> None:
     默认值、choices 和 help 文案绑定到 ``backtest`` 命令。副作用：修改解析器。
     """
     backtest = add_parser("backtest", help="运行技术基线回测")
-    backtest.add_argument("--data", required=True)
+    backtest.add_argument("--data")
+    backtest.add_argument("--dataset", help="已封存的 canonical dataset 目录")
     backtest.add_argument("--cash", type=float, required=True)
     backtest.add_argument("--config")
     backtest.add_argument("--security-master")
@@ -66,14 +70,53 @@ def run_backtest_command(args: argparse.Namespace, repo_root: Path) -> int:
     返回：成功为 0。副作用：读取用户指定输入、运行引擎、在 ``outputs`` 发布独立实验。
     准入和运行中哈希核对由准备对象负责；错误向 ``main`` 传播，以保留原 CLI 错误处理。
     """
+    dataset = None
+    if args.dataset:
+        conflicting = ("data", "universe", "prevalidated_quality", "identity_events", "corporate_actions",
+                       "trading_calendar", "market_rules", "fees", "security_master", "benchmark_data",
+                       "accounting_events", "accounting_opening_snapshot", "backtest_checkpoint")
+        if any(getattr(args, key) for key in conflicting):
+            raise ValueError("--dataset 不能与旧行情、股票池或账务来源 flags 混用")
+        dataset = load_research_dataset(Path(args.dataset) if Path(args.dataset).is_absolute() else repo_root / args.dataset)
+        if ((args.evaluation_start and args.evaluation_start != dataset.evaluation_start.isoformat())
+                or (args.evaluation_end and args.evaluation_end != dataset.evaluation_end.isoformat())):
+            raise ValueError("BLOCKED: 评价窗口与 dataset 不一致")
+        # TODO: 引擎尚未隔离预热交易与基准，禁止带 WARMUP 的 dataset 运行。
+        if dataset.warmup_start < dataset.evaluation_start:
+            raise ValueError("BLOCKED: dataset 包含 WARMUP；预热不交易功能尚未实现")
+        if dataset.purpose == "COMPATIBILITY_FIXTURE":
+            if not args.diagnostic or args.formal:
+                raise ValueError("兼容夹具仅供诊断，不得用于研究结论或正式基线")
+            print("COMPATIBILITY_FIXTURE：仅用于兼容测试，不能用于研究结论", file=sys.stderr)
+        args = copy.copy(args)
+        args.evaluation_start = dataset.evaluation_start.isoformat()
+        args.evaluation_end = dataset.evaluation_end.isoformat()
+        args.data = str(dataset.files["bars"])
+        args.identity_events = str(dataset.files["identity_events"])
+        args.corporate_actions = str(dataset.files["corporate_actions"])
+        args.trading_calendar = str(dataset.files["calendar"]) if args.accounting_mode == "ledger_v2" else None
+        args.market_rules = str(dataset.files["market_rules"]) if "market_rules" in dataset.files else None
+        args.fees = str(dataset.files["fees"]) if "fees" in dataset.files else None
+        # 兼容夹具保留原引擎质量检查口径，避免改变 golden。
+        args.prevalidated_quality = str(dataset.files["quality"]) if dataset.purpose != "COMPATIBILITY_FIXTURE" else None
+    else:
+        if not args.data:
+            raise ValueError("请提供 --dataset，或在兼容期提供 --data")
+        print("DEPRECATED：旧行情输入入口将在后续版本迁移至 --dataset", file=sys.stderr)
     config = load_config(args.config)
     prepared = prepare_backtest_inputs(args, config, repo_root)
+    if dataset is not None and "evaluation_bars" in dataset.files:
+        # 无预热且字节一致时，沿用冻结来源路径，使 checkpoint 保持可重现。
+        if dataset.file_sha256["evaluation_bars"] == dataset.file_sha256["bars"]:
+            prepared.engine_kwargs["source_data_path"] = dataset.files["evaluation_bars"]
 
     run_started_at_utc = datetime.now(timezone.utc).isoformat()
     result = prepared.run(args.cash, config)
     run_completed_at_utc = datetime.now(timezone.utc).isoformat()
 
     prepared.verify_after_run(result)
+    if dataset is not None:
+        dataset.verify_unchanged()
     folder, published_metrics = write_backtest_artifacts(
         repo_root / "outputs",
         result,

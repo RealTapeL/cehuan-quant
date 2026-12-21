@@ -9,6 +9,7 @@ from cehuan.cli.backtest import register_backtest_command
 from cehuan.cli.baseline import register_baseline_commands
 from cehuan.cli.baostock_capture import register_baostock_capture_commands
 from cehuan.cli.daily_research import register_daily_research_commands
+from cehuan.cli.dataset import register_dataset_command
 from cehuan.cli.lookback import register_lookback_commands
 from cehuan.cli.market_data import register_market_data_commands
 from cehuan.cli.plan import register_plan_command
@@ -33,6 +34,8 @@ def _parser() -> argparse.ArgumentParser:
     register_universe_commands(subs.add_parser)
 
     register_backtest_command(subs.add_parser)
+
+    register_dataset_command(subs.add_parser)
 
     register_baseline_commands(subs.add_parser)
 
