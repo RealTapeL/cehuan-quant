@@ -88,6 +88,9 @@ def run_backtest_command(args: argparse.Namespace, repo_root: Path) -> int:
             if not args.diagnostic or args.formal:
                 raise ValueError("兼容夹具仅供诊断，不得用于研究结论或正式基线")
             print("COMPATIBILITY_FIXTURE：仅用于兼容测试，不能用于研究结论", file=sys.stderr)
+        missing_sources = [role for role in ("market_rules", "fees") if role not in dataset.files]
+        if missing_sources:
+            raise ValueError("BLOCKED: dataset 缺少来源：" + ", ".join(missing_sources))
         args = copy.copy(args)
         args.evaluation_start = dataset.evaluation_start.isoformat()
         args.evaluation_end = dataset.evaluation_end.isoformat()

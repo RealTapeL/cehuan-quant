@@ -185,6 +185,23 @@ def test_backtest_dataset_rejects_extra_security_master(tmp_path, capsys):
     assert "不能" in capsys.readouterr().err
 
 
+def test_backtest_dataset_blocks_missing_rule_and_fee_sources(tmp_path, capsys, monkeypatch):
+    from types import SimpleNamespace
+    from cehuan.cli import backtest
+    from cehuan.cli import main as cli_main
+
+    dataset = SimpleNamespace(warmup_start=date(2024, 1, 3), evaluation_start=date(2024, 1, 3),
+                              evaluation_end=date(2024, 1, 4), purpose="RESEARCH",
+                              files={"bars": tmp_path / "bars.csv", "identity_events": tmp_path / "identity.csv",
+                                     "corporate_actions": tmp_path / "actions.csv", "calendar": tmp_path / "calendar.csv"})
+    monkeypatch.setattr(backtest, "load_research_dataset", lambda _: dataset)
+    result = cli_main.main(["backtest", "--dataset", str(tmp_path), "--cash", "1000", "--diagnostic",
+                            "--accounting-mode", "ledger_v2"])
+    assert result == 1
+    error = capsys.readouterr().err
+    assert "BLOCKED" in error and "market_rules" in error and "fees" in error
+
+
 def test_builder_blocks_unbound_upstream_manifests(tmp_path):
     """健康标志和一致的文件哈希不能代替上游快照清单。"""
     src = sources(tmp_path)
