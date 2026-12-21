@@ -29,6 +29,7 @@ class VerifiedResearchDataset:
     warmup_start: date
     evaluation_start: date
     evaluation_end: date
+    purpose: str
 
     def verify_unchanged(self) -> None:
         """发布结果前重新核对文件及 manifest，变更时阻断。"""
@@ -59,7 +60,12 @@ def load_research_dataset(root: str | Path) -> VerifiedResearchDataset:
     entries = manifest.get("files")
     if not isinstance(entries, dict):
         raise ValueError("dataset manifest 缺少文件登记")
-    required = {"bars", "quality", "membership", "calendar", "bar_phase", "identity_events", "corporate_actions"}
+    purpose = manifest.get("purpose", "RESEARCH")
+    if purpose not in {"RESEARCH", "COMPATIBILITY_FIXTURE"}:
+        raise ValueError("dataset purpose 无效")
+    required = {"bars", "quality", "calendar", "bar_phase", "identity_events", "corporate_actions"}
+    if purpose != "COMPATIBILITY_FIXTURE":
+        required.add("membership")
     if not required.issubset(entries):
         raise ValueError("dataset 缺少必需文件：" + ", ".join(sorted(required - entries.keys())))
     paths: dict[str, Path] = {}
@@ -84,13 +90,20 @@ def load_research_dataset(root: str | Path) -> VerifiedResearchDataset:
     quality = json.loads(paths["quality"].read_text(encoding="utf-8"))
     if not quality.get("healthy") or quality.get("data_sha256") != hashes["bars"]:
         raise ValueError("dataset quality 未通过或未绑定完整行情")
-    for role in ("membership", "calendar", "bar_phase", "identity_events"):
+    for role in ("calendar", "bar_phase", "identity_events"):
         if quality.get(f"{role}_sha256") != hashes[role]:
             raise ValueError(f"dataset quality 未绑定对应来源：{role}")
-    if quality.get("warmup_membership_status") != "VERIFIED":
-        raise ValueError("BLOCKED: 缺少预热成员证据")
-    if quality.get("evaluation_membership_status") != "VERIFIED":
-        raise ValueError("BLOCKED: 缺少评价期成员证据")
+    if "membership" in hashes and quality.get("membership_sha256") != hashes["membership"]:
+        raise ValueError("dataset quality 未绑定对应来源：membership")
+    if purpose == "COMPATIBILITY_FIXTURE":
+        if (quality.get("warmup_membership_status") != "NOT_APPLICABLE"
+                or quality.get("evaluation_membership_status") != "NOT_APPLICABLE"):
+            raise ValueError("兼容夹具必须将成员状态标记为 NOT_APPLICABLE")
+    else:
+        if quality.get("warmup_membership_status") != "VERIFIED":
+            raise ValueError("BLOCKED: 缺少预热成员证据")
+        if quality.get("evaluation_membership_status") != "VERIFIED":
+            raise ValueError("BLOCKED: 缺少评价期成员证据")
     try:
         warmup_start = date.fromisoformat(manifest["window"]["warmup_start"])
         start = date.fromisoformat(manifest["window"]["start"])
@@ -133,4 +146,4 @@ def load_research_dataset(root: str | Path) -> VerifiedResearchDataset:
     if sha256_file(manifest_file) != manifest_sha:
         raise ValueError("dataset manifest 在读取期间发生变化")
     return VerifiedResearchDataset(root, manifest["dataset_id"], manifest_sha, paths, hashes,
-                                   warmup_start, start, end)
+                                   warmup_start, start, end, purpose)

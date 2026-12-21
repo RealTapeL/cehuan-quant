@@ -84,3 +84,24 @@ def test_loader_rejects_phase_and_manifest_tampering(tmp_path):
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="dataset_id"):
         load_research_dataset(tmp_path)
+
+
+def test_not_applicable_membership_requires_explicit_fixture_purpose(tmp_path):
+    """成员不适用只可用于明确标识的兼容夹具，不能当成研究证据。"""
+    manifest = make_dataset(tmp_path)
+    del manifest["files"]["membership"]
+    quality_path = tmp_path / "quality.json"
+    quality = json.loads(quality_path.read_text())
+    quality["warmup_membership_status"] = "NOT_APPLICABLE"
+    quality["evaluation_membership_status"] = "NOT_APPLICABLE"
+    quality.pop("membership_sha256")
+    quality_path.write_text(json.dumps(quality))
+    manifest["files"]["quality"]["sha256"] = hashlib.sha256(quality_path.read_bytes()).hexdigest()
+    manifest["dataset_id"] = dataset_id_from_manifest(manifest)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="membership"):
+        load_research_dataset(tmp_path)
+    manifest["purpose"] = "COMPATIBILITY_FIXTURE"
+    manifest["dataset_id"] = dataset_id_from_manifest(manifest)
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    assert load_research_dataset(tmp_path).purpose == "COMPATIBILITY_FIXTURE"
